@@ -1,0 +1,32 @@
+[package]
+name = "blender-gate"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room Rust MCP server for a live Blender instance: read tools, a single-writer session lock, and a decide()-gated execute_code"
+license = "Apache-2.0"
+authors = ["Qompass AI"]
+publish = false
+
+[lib]
+name = "blender_gate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blender-gate"
+path = "src/main.rs"
+
+[dependencies]
+# rmcp pinned to the fleet version (D-113): one SDK version across
+# every estate server. Modern protocol era only (2026-07-28); see
+# src/guard.rs.
+rmcp = { version = "=3.8.0", features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.23"
+sha2 = "0.10"
+
+[dev-dependencies]
+base64 = "0.23"
+sha2 = "0.10"

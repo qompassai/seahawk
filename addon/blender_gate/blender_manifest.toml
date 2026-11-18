@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "blender_gate"
+version = "0.1.0"
+name = "blender-gate"
+tagline = "Loopback control socket for the blender-gate MCP server"
+maintainer = "Qompass AI"
+type = "add-on"
+blender_version_min = "5.1.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Opens a loopback-only, token-authenticated control socket"
+files = "Writes renders, screenshots and its endpoint file under the user runtime dir"
