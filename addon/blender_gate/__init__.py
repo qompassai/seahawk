@@ -18,6 +18,7 @@ import bpy
 from . import listener as _listener
 from .lock import CONTENT_LABELS, SessionTable
 from .ops_read import read_ops
+from .ops_spec import spec_ops
 from .ops_write import check_session_fits_live_file, write_ops
 from .protocol import Context, Op, lock_ops
 
@@ -46,6 +47,7 @@ def build(port: int, background: bool) -> _listener.Listener:
     ops.update(read_ops(out_dir))
     ops.update(lock_ops())
     ops.update(write_ops())
+    ops.update(spec_ops())
     plain_open = ops["session_open"].fn
 
     def session_open(params: dict, ctx_) -> dict:

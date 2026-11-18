@@ -295,6 +295,29 @@ pub fn specs() -> Vec<ToolSpec> {
             deadline_secs: 300,
             returns_image: false,
         },
+        ToolSpec {
+            name: "scene_spec_export",
+            op: "scene_spec_get",
+            class: Class::Read,
+            description: "Write the active scene's blocking-level state to a scene-spec JSON file in the project tree (schema blender-gate/scene-spec/v1): frame range, fps, resolution, camera, collection tree, and per object type, collections, parent, transforms and camera/light/empty data; meshes as proxy bounds. Deterministic: export, apply, export is a fixed point. Carries the live lane stamp.",
+            properties: json!({"path": {"type": "string", "description": "Absolute path ending in .json; the directory must exist."}}),
+            required: &["path"],
+            deadline_secs: 60,
+            returns_image: false,
+        },
+        ToolSpec {
+            name: "scene_spec_apply",
+            op: "scene_spec_apply",
+            class: Class::Write,
+            description: "Rebuild the active scene from a scene-spec file (replace mode: removes the scene's objects and collections first; meshes become boxes spanning their proxy bounds). Lane law: a spec recording an nsfw scene cannot be applied in an sfw session without an Owner reclassification record for the file's sha256. Needs the write lock. Audited.",
+            properties: json!({
+                "session_id": session_prop(),
+                "path": {"type": "string", "description": "Absolute path of a scene-spec .json file."}
+            }),
+            required: &["session_id", "path"],
+            deadline_secs: 300,
+            returns_image: false,
+        },
     ]
 }
 

@@ -31,9 +31,9 @@ not claimed.
 
 | class | tools |
 |-------|-------|
-| read (free) | `bridge_status`, `blend_file_summary`, `list_objects`, `object_summary`, `collection_summary`, `viewport_screenshot`*, `viewport_navigate`*, `render_thumbnail`, `render_viewport`, `api_docs_search` |
+| read (free) | `bridge_status`, `blend_file_summary`, `list_objects`, `object_summary`, `collection_summary`, `viewport_screenshot`*, `viewport_navigate`*, `render_thumbnail`, `render_viewport`, `api_docs_search`, `scene_spec_export` |
 | lock | `session_open`, `session_close`, `lock_acquire`, `lock_release`, `lock_status` |
-| write (gated, audited) | `execute_code`, `blend_open`, `blend_save` |
+| write (gated, audited) | `execute_code`, `blend_open`, `blend_save`, `scene_spec_apply` |
 
 \* GUI sessions only; a headless Blender refuses with
 `unavailable_in_background`.
@@ -78,6 +78,17 @@ be opened into an sfw session unless the Owner has written a
 is refused before loading (by its sidecar) or unloaded after loading
 (by its in-file stamp).
 
+## Scene spec: state in the project tree
+
+`scene_spec_export` writes the scene's blocking-level state (scene
+settings, collection tree, per-object transforms, parenting, and
+camera/light/empty data, with meshes as proxy bounds) to a
+deterministic JSON file (`blender-gate/scene-spec/v1`).
+`scene_spec_apply` rebuilds a scene from that file. Export → apply into
+a fresh Blender → export is byte-identical (live-tested). The spec
+carries the lane stamp, so applying an nsfw-built spec in an sfw session
+needs an Owner reclassification record.
+
 ## Files and configuration
 
 | what | default |
@@ -112,6 +123,16 @@ Policy shape: see `src/policy.rs`. Example:
 - Records the server reads but never writes (policy, reclassification)
   can be forged by anything with the user's file access. Their
   integrity is the file system's.
+
+## Reference clients
+
+`scripts/verify_clients.sh <blender> <blender-gate> <mcp_probe> <Diver repo> <out dir>`
+drives a live headless Blender through phlow's rmcp client
+(`phlow-mcp` example `mcp_probe`) and Diver's native Lua client
+(`lua/ai/mcp/client.lua`, run with `nvim --clean -l`, against a scratch
+registry). Note: phlow's client surfaces only the first text block of a
+result, so inline images reach phlow as the JSON record (path, sha256),
+not as image content.
 
 ## Tests
 

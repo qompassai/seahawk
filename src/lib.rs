@@ -12,4 +12,5 @@ pub mod gated;
 pub mod guard;
 pub mod policy;
 pub mod server;
+pub mod spec;
 pub mod tools;

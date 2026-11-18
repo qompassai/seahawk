@@ -83,6 +83,13 @@ impl GateServer {
         if spec.class == Class::Write {
             return crate::gated::call(self, &spec, session, params).await;
         }
+        if spec.name == "scene_spec_export" {
+            let value = crate::spec::export(self, &params).await?;
+            return Ok(ToolOutput {
+                value,
+                image_base64: None,
+            });
+        }
         self.forward(&spec, session.as_deref(), params).await
     }
 

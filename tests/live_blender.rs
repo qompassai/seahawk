@@ -501,3 +501,101 @@ fn rung2_execute_gate_stamps_and_lane_law() {
     assert!(lines.iter().any(|l| l["decision"]["code"] == "lane_law"));
     assert!(lines.iter().any(|l| l["decision"]["code"] == "tripwire"));
 }
+
+#[test]
+#[ignore = "needs a Blender binary: set BLENDER_GATE_BLENDER and pass --ignored"]
+fn rung3_scene_spec_round_trip_across_instances() {
+    let work = temp_dir("live-r3-work");
+    let policy = work.join("policy.json");
+    let reclass = work.join("reclass");
+    std::fs::create_dir_all(&reclass).unwrap();
+    std::fs::write(
+        &policy,
+        json!({"version": 1, "reclassification_dir": reclass,
+               "lanes": {"general": {"execute_code": true}, "restricted": {"execute_code": true}}})
+        .to_string(),
+    )
+    .unwrap();
+    let audit = work.join("audit.jsonl");
+    let spec1 = work.join("plaza.scene.json");
+    let spec_nsfw = work.join("plaza-nsfw.scene.json");
+
+    // instance 1: author a parented camera rig, export, then taint and export again
+    let live = LiveBlender::start("live-r3a", None);
+    let mut a = Mcp::spawn_with(&live.endpoint(), &policy, &audit);
+    let sa = open_session(&mut a, "model-a", "general", "sfw");
+    ok(&mut a, "lock_acquire", json!({"session_id": sa}));
+    plan_run(
+        &mut a,
+        &sa,
+        "import math\nbpy.data.objects['Hero'].rotation_euler = (0.1, 0.2, 0.3)\nrig = bpy.data.objects.new('Dolly', None)\nrig.empty_display_type = 'ARROWS'\nbpy.data.collections['CameraRig'].objects.link(rig)\nrig.location = (1.0, -4.0, 0.5)\nrig.rotation_euler = (0.0, 0.0, math.radians(15))\nbpy.context.view_layer.update()\ncam = bpy.data.objects['Cam']\ncam.parent = rig\ncam.matrix_parent_inverse = rig.matrix_world.inverted()",
+    );
+    let (exported, _) = ok(&mut a, "scene_spec_export", json!({"path": spec1}));
+    assert_eq!(exported["objects"], 6);
+    assert_eq!(exported["content_label"], "sfw");
+    refused(
+        &mut a,
+        "scene_spec_export",
+        json!({"path": "relative.json"}),
+        "bad_params",
+    );
+    ok(&mut a, "session_close", json!({"session_id": sa}));
+    let sn = open_session(&mut a, "model-n", "restricted", "nsfw");
+    ok(&mut a, "lock_acquire", json!({"session_id": sn}));
+    plan_run(&mut a, &sn, "bpy.data.objects['Hero'].location.x = 3.0");
+    let (tainted, _) = ok(&mut a, "scene_spec_export", json!({"path": spec_nsfw}));
+    assert_eq!(tainted["content_label"], "nsfw");
+    let nsfw_sha = tainted["sha256"].as_str().unwrap().to_string();
+    a.shutdown();
+    live.stop();
+
+    // instance 2: a fresh Blender rebuilds the scene from the file alone
+    let live = LiveBlender::start("live-r3b", None);
+    let mut b = Mcp::spawn_with(&live.endpoint(), &policy, &audit);
+    let sb = open_session(&mut b, "model-b", "general", "sfw");
+    ok(&mut b, "lock_acquire", json!({"session_id": sb}));
+    let (applied, _) = ok(
+        &mut b,
+        "scene_spec_apply",
+        json!({"session_id": sb, "path": spec1}),
+    );
+    assert_eq!(applied["objects"], 6);
+    let spec2 = work.join("plaza-roundtrip.scene.json");
+    ok(&mut b, "scene_spec_export", json!({"path": spec2}));
+    assert_eq!(
+        std::fs::read(&spec1).unwrap(),
+        std::fs::read(&spec2).unwrap(),
+        "export -> apply (fresh instance) -> export is not a fixed point"
+    );
+    let (cam, _) = ok(&mut b, "object_summary", json!({"name": "Cam"}));
+    assert_eq!(cam["parent"], "Dolly");
+    // lane law on spec files
+    refused(
+        &mut b,
+        "scene_spec_apply",
+        json!({"session_id": sb, "path": spec_nsfw}),
+        "lane_law",
+    );
+    std::fs::write(
+        reclass.join(format!("{nsfw_sha}.json")),
+        json!({"sha256": nsfw_sha, "from": "nsfw", "to": "sfw", "approved_by": "Owner (test)"})
+            .to_string(),
+    )
+    .unwrap();
+    let (applied, _) = ok(
+        &mut b,
+        "scene_spec_apply",
+        json!({"session_id": sb, "path": spec_nsfw}),
+    );
+    assert_eq!(applied["reclassified"], true);
+    // apply needs the lock: a second session cannot
+    let sc = open_session(&mut b, "model-c", "general", "sfw");
+    refused(
+        &mut b,
+        "scene_spec_apply",
+        json!({"session_id": sc, "path": spec1}),
+        "lock_held",
+    );
+    b.shutdown();
+    live.stop();
+}

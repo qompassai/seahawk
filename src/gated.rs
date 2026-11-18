@@ -167,6 +167,7 @@ pub async fn call(
         "execute_code" => execute_code(server, &session, &params).await?,
         "blend_open" => blend_open(server, &session, &params).await?,
         "blend_save" => blend_save(server, &session, &params).await?,
+        "scene_spec_apply" => scene_spec_apply(server, &session, &params).await?,
         other => return Err(format!("internal: no gated handler for {other}")),
     };
     Ok(ToolOutput {
@@ -261,6 +262,59 @@ async fn execute_code(
     let mut value = result?;
     value["attempt"] = json!(attempt);
     value["plan_id"] = json!(sha);
+    if !audit_error.is_null() {
+        value["audit_outcome_error"] = audit_error;
+    }
+    Ok(value)
+}
+
+async fn scene_spec_apply(
+    server: &GateServer,
+    session: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, String> {
+    let path = crate::spec::path_for_apply(params)?;
+    let (spec, sha) = crate::spec::read_spec(&path)?;
+    let label = crate::spec::spec_label(&spec);
+    let info = session_info(server, session).await?;
+    let session_sfw = info.content_label == "sfw";
+    let reclassified =
+        session_sfw && label != "sfw" && server.policy.reclassified(&sha, "nsfw", "sfw")?;
+    let blocked = session_sfw && label != "sfw" && !reclassified;
+    let attempt = attempt_id();
+    let mut record = base_record("scene_spec_apply", &attempt, session, &info);
+    record["path"] = json!(path);
+    record["file_sha256"] = json!(sha);
+    record["spec_label"] = json!(label);
+    record["reclassified"] = json!(reclassified);
+    record["decision"] = if blocked {
+        json!({"allow": false, "code": "lane_law"})
+    } else {
+        json!({"allow": true})
+    };
+    audit(server, record)?;
+    if blocked {
+        return Err(format!(
+            "lane_law: {} records an {label} scene; an sfw session cannot apply it without an Owner reclassification record for sha256 {sha}",
+            path.display()
+        ));
+    }
+    let mut p = Map::new();
+    p.insert("spec".into(), spec);
+    let result = server
+        .bridge
+        .call(
+            "scene_spec_apply",
+            Some(session),
+            p,
+            Duration::from_secs(300),
+        )
+        .await
+        .map_err(|e| e.to_string());
+    let audit_error = outcome(server, &attempt, &result);
+    let mut value = result?;
+    value["file_sha256"] = json!(sha);
+    value["reclassified"] = json!(reclassified);
     if !audit_error.is_null() {
         value["audit_outcome_error"] = audit_error;
     }
