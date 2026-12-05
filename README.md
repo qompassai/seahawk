@@ -144,3 +144,7 @@ actuate-class default-deny via `decide()`, append-only op log,
 lab-only. Publication to crates.io / the MCP registry is held
 for the Owner's word (see `CHANGELOG.md` and the 1.0 gate
 report). Repository: <https://github.com/qompassai/seahawk>.
+
+## License
+
+This repository is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.
