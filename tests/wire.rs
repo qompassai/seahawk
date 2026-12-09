@@ -26,6 +26,9 @@ const WRITE_TOOL: &str = "EditorToolset.EditorAppToolset.SelectActors";
 const EXEC_TOOL: &str =
     "editor_toolset.toolsets.programmatic.ProgrammaticToolset.execute_tool_script";
 const UNCLASSIFIED_TOOL: &str = "Fake.NewToolset.MysteryTool";
+const SET_PROPS_TOOL: &str = "editor_toolset.toolsets.object.ObjectTools.set_properties";
+const DELETE_TOOL: &str = "editor_toolset.toolsets.asset.AssetTools.delete";
+const SAVE_ASSETS_TOOL: &str = "editor_toolset.toolsets.asset.AssetTools.save_assets";
 
 // ---------------------------------------------------------------------------
 // Stub downstream (Epic's editor server, faked at the wire)
@@ -103,7 +106,7 @@ fn stub_handle(stream: &mut std::net::TcpStream, dispatches: &Arc<Mutex<Vec<Valu
         "list_toolsets" => json!({
             "jsonrpc": "2.0", "id": id,
             "result": {"content": [{"type": "text", "text":
-                "Available toolsets:\n  - EditorToolset.EditorAppToolset: app tools\n  - editor_toolset.toolsets.programmatic.ProgrammaticToolset: programmatic\n  - Fake.NewToolset: fake\n"}]}
+                "Available toolsets:\n  - EditorToolset.EditorAppToolset: app tools\n  - editor_toolset.toolsets.programmatic.ProgrammaticToolset: programmatic\n  - editor_toolset.toolsets.object.ObjectTools: object tools\n  - editor_toolset.toolsets.asset.AssetTools: asset tools\n  - Fake.NewToolset: fake\n"}]}
         }),
         "describe_toolset" => {
             let toolset = arguments
@@ -127,6 +130,24 @@ fn stub_handle(stream: &mut std::net::TcpStream, dispatches: &Arc<Mutex<Vec<Valu
                     "tools": [
                         {"name": EXEC_TOOL, "description": "Execute a Python script against the toolset APIs",
                          "inputSchema": {"type": "object", "properties": {"script": {"type": "string"}}}}
+                    ]
+                }),
+                "editor_toolset.toolsets.object.ObjectTools" => json!({
+                    "name": "editor_toolset.toolsets.object.ObjectTools",
+                    "version": "1.0", "description": "object tools",
+                    "tools": [
+                        {"name": SET_PROPS_TOOL, "description": "Sets properties on an object",
+                         "inputSchema": {"type": "object", "properties": {"object": {"type": "object"}, "properties": {"type": "object"}}}}
+                    ]
+                }),
+                "editor_toolset.toolsets.asset.AssetTools" => json!({
+                    "name": "editor_toolset.toolsets.asset.AssetTools",
+                    "version": "1.0", "description": "asset tools",
+                    "tools": [
+                        {"name": DELETE_TOOL, "description": "Deletes an asset",
+                         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                        {"name": SAVE_ASSETS_TOOL, "description": "Saves assets",
+                         "inputSchema": {"type": "object", "properties": {"asset_paths": {"type": "array", "items": {"type": "string"}}}}}
                     ]
                 }),
                 "Fake.NewToolset" => json!({
@@ -204,7 +225,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(port: u16, execute_enabled: bool) -> Self {
+    fn new_with_policy(port: u16, execute_enabled: bool, policy_extra: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "seahawk-wire-{}-{}",
@@ -220,7 +241,7 @@ impl Scratch {
         let body = format!(
             "[server]\nagent_token = \"{AGENT_TOKEN}\"\noperator_token = \"{OPERATOR_TOKEN}\"\n\
              [downstream]\nurl = \"http://127.0.0.1:{port}/mcp\"\ntimeout_secs = 10\n\
-             [policy]\n{enabled}\n\
+             [policy]\n{enabled}{policy_extra}\n\
              [oplog]\npath = \"{}\"\n",
             dir.join("oplog.jsonl").display()
         );
@@ -250,8 +271,12 @@ struct Session {
 
 impl Session {
     fn spawn(execute_enabled: bool) -> (Self, Stub) {
+        Self::spawn_with_policy(execute_enabled, "")
+    }
+
+    fn spawn_with_policy(execute_enabled: bool, policy_extra: &str) -> (Self, Stub) {
         let stub = start_stub();
-        let scratch = Scratch::new(stub.port, execute_enabled);
+        let scratch = Scratch::new_with_policy(stub.port, execute_enabled, policy_extra);
         let mut child = Command::new(env!("CARGO_BIN_EXE_seahawk"))
             .arg(scratch.dir.join("seahawk.toml"))
             // D-934: this suite exercises the whole surface;
@@ -627,6 +652,116 @@ fn write_call_round_trips() {
     assert_eq!(result_text(&response), "called SelectActors");
     let log = s.oplog_text();
     assert!(log.contains("\"class\":\"write\""), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// Write-class gate battery (E-5 cure, 2026-12-09). Before the
+// cure, the first two tests ran in repro form and asserted the
+// calls WERE dispatched (see the cure record); they now assert
+// refusal before dispatch.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_property_settings_object_refused_before_dispatch() {
+    let (mut s, stub) = Session::spawn(false);
+    s.handshake();
+    let _ = s.rpc("tools/list", json!({"_meta": meta()}));
+    let before = stub.dispatch_count();
+    let response = s.call(
+        SET_PROPS_TOOL,
+        json!({"object": {"ref_path": "/Script/Engine.Default__Engine"},
+               "properties": {"fixed_frame_rate": 30}}),
+        None,
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        structured_error_code(&response).as_deref(),
+        Some("seahawk_write_target_refused")
+    );
+    assert_eq!(stub.dispatch_count(), before, "refused write dispatched!");
+    let log = s.oplog_text();
+    assert!(
+        log.contains("refused:seahawk_write_target_refused"),
+        "op log must record the refusal: {log}"
+    );
+}
+
+#[test]
+fn write_asset_delete_refused_before_dispatch() {
+    let (mut s, stub) = Session::spawn(false);
+    s.handshake();
+    let _ = s.rpc("tools/list", json!({"_meta": meta()}));
+    let before = stub.dispatch_count();
+    // Even WITH the operator token: the tool is not enabled in
+    // policy, and the destructive subclass is default-deny.
+    let response = s.call(
+        DELETE_TOOL,
+        json!({"path": "/Game/Characters/Hero"}),
+        Some(OPERATOR_TOKEN),
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        structured_error_code(&response).as_deref(),
+        Some("seahawk_write_destructive_disabled")
+    );
+    assert_eq!(stub.dispatch_count(), before, "refused delete dispatched!");
+}
+
+#[test]
+fn write_asset_delete_dispatches_with_both_keys() {
+    let policy = format!("write_destructive_enabled = [\"{DELETE_TOOL}\"]\n");
+    let (mut s, stub) = Session::spawn_with_policy(false, &policy);
+    s.handshake();
+    let _ = s.rpc("tools/list", json!({"_meta": meta()}));
+    let before = stub.dispatch_count();
+    // Enabled in policy but no operator token on the call: the
+    // second key is missing.
+    let response = s.call(DELETE_TOOL, json!({"path": "/Game/Characters/Hero"}), None);
+    assert_eq!(
+        structured_error_code(&response).as_deref(),
+        Some("seahawk_operator_required"),
+        "{response}"
+    );
+    assert_eq!(stub.dispatch_count(), before);
+    // Both keys: the delete dispatches.
+    let response = s.call(
+        DELETE_TOOL,
+        json!({"path": "/Game/Characters/Hero"}),
+        Some(OPERATOR_TOKEN),
+    );
+    assert_eq!(result_text(&response), "called delete");
+    assert_eq!(stub.dispatch_count(), before + 1);
+}
+
+#[test]
+fn write_save_assets_in_project_dispatches() {
+    let (mut s, _stub) = Session::spawn(false);
+    s.handshake();
+    let response = s.call(
+        SAVE_ASSETS_TOOL,
+        json!({"asset_paths": ["/Game/Sequences/Shot"]}),
+        None,
+    );
+    assert_eq!(result_text(&response), "called save_assets");
+}
+
+#[test]
+fn write_save_assets_outside_project_refused() {
+    let (mut s, stub) = Session::spawn(false);
+    s.handshake();
+    let _ = s.rpc("tools/list", json!({"_meta": meta()}));
+    let before = stub.dispatch_count();
+    let response = s.call(
+        SAVE_ASSETS_TOOL,
+        json!({"asset_paths": ["/Engine/Secret"]}),
+        None,
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        structured_error_code(&response).as_deref(),
+        Some("seahawk_write_path_refused")
+    );
+    assert_eq!(stub.dispatch_count(), before, "refused write dispatched!");
 }
 
 // ---------------------------------------------------------------------------

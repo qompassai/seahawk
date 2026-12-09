@@ -45,6 +45,30 @@ actuate_enabled = []
 # Per-tool class overrides, e.g. classify a tool the census has
 # not covered, or tighten a class:
 # class_overrides = { "Some.Toolset.Tool" = "execute" }
+# Write-class policy (E-5 cure): brokered Unreal write calls
+# are decided per tool, with their arguments — the write class
+# as a whole is not allowed. UE content/object path arguments
+# must stay under these content roots (the project's own /Game
+# mount by default; add "/Engine" only if your workflow
+# legitimately writes engine content):
+write_content_roots = ["/Game"]
+# Filesystem roots for file-path arguments in write calls
+# (imports/exports). Empty = file-path arguments in write
+# calls are refused until the operator names roots here.
+write_file_roots = []
+# Destructive-subclass write tools (asset delete/move, level
+# load, actor removal/merge — the compiled-in table in
+# model.rs, plus write_destructive_tools additions below) are
+# default-deny under the two-key rule, exactly like execute:
+# enabling a tool here is necessary but not sufficient — each
+# call must also carry the operator token.
+write_destructive_enabled = []
+# Operator additions to the destructive subclass or to the
+# generic-property-writer set (ObjectTools.set_properties and
+# reset_properties are compiled in). Membership can only
+# grow: no key removes a compiled-in member.
+# write_destructive_tools = []
+# write_property_writer_tools = []
 
 # GUI applications Seahawk may observe and (when enabled above)
 # drive on its own X11 display (S4). Registration exists ONLY

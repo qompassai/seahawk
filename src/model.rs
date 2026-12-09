@@ -130,6 +130,63 @@ pub fn default_class(tool_name: &str) -> Option<ToolClass> {
     DEFAULT_CLASSES.get(&tool_name.to_lowercase()).copied()
 }
 
+/// The destructive subclass of the write class (E-5 cure,
+/// 2026-12-09): census write tools whose effect destroys an
+/// asset or a level object outright, or replaces the editor's
+/// working set wholesale — as distinct from the in-asset
+/// structural edits (remove a node, a track, a row) that are the
+/// ordinary currency of editor work and stay plain writes. The
+/// subclass is decided distinctly in policy.rs (the two-key
+/// rule, like actuate/execute). Membership is compiled in from
+/// the census; operator policy may ADD members
+/// (`policy.write_destructive_tools`) but never remove one —
+/// the same asymmetry class_overrides carries for the Blender
+/// table, so a mis-authored policy cannot quietly reopen a
+/// destructive tool.
+pub const DESTRUCTIVE_WRITE_TOOLS: [&str; 5] = [
+    // Deletes assets from the project; permanent once saved.
+    "editor_toolset.toolsets.asset.AssetTools.delete",
+    // Rename/move: removes the source asset and can overwrite
+    // an existing destination asset.
+    "editor_toolset.toolsets.asset.AssetTools.move",
+    // Removes actors from the level (destroys level objects).
+    "editor_toolset.toolsets.scene.SceneTools.remove_from_scene",
+    // Replaces the editor's current level; unsaved state in the
+    // outgoing level is discarded.
+    "editor_toolset.toolsets.scene.SceneTools.load_level",
+    // Merges actors into a new mesh and removes the sources.
+    "editor_toolset.toolsets.scene.SceneTools.merge_actors",
+];
+
+/// The compiled-in destructive-write class of a tool
+/// (case-insensitive, matching the broker's name discipline).
+pub fn destructive_write_class(tool_name: &str) -> bool {
+    DESTRUCTIVE_WRITE_TOOLS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(tool_name))
+}
+
+/// The generic property writers (E-5 cure, 2026-12-09): the
+/// census flagged these two — a property write through them can
+/// reach almost any UObject, including settings objects
+/// (SURFACE.md §5). policy.rs confines their target argument to
+/// content objects under the write content roots and refuses
+/// class-default / settings targets outright. Operator policy
+/// may add members (`policy.write_property_writer_tools`) but
+/// never remove one.
+pub const PROPERTY_WRITER_TOOLS: [&str; 2] = [
+    "editor_toolset.toolsets.object.ObjectTools.set_properties",
+    "editor_toolset.toolsets.object.ObjectTools.reset_properties",
+];
+
+/// Whether a tool is a compiled-in generic property writer
+/// (case-insensitive).
+pub fn property_writer_class(tool_name: &str) -> bool {
+    PROPERTY_WRITER_TOOLS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(tool_name))
+}
+
 /// The Blender stroke provider's class table (DESIGN §1 +
 /// DESIGN-ANIM §2): the twenty-five `blender.*` tools and their
 /// classes — the twelve v1 stroke ops plus the thirteen v2
