@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "seahawk"
+abstract: "Seahawk — the estate's authenticated broker for Unreal Engine's built-in MCP server (Epic's ModelContextProtocol plugin in UE 5.8): token-authenticated, class-curated, execute-class default-deny, append-only op log. Modern MCP era only (2026-07-28) on the agent side; bridges to Epic's legacy-era localhost server downstream. Lab-only."
+authors:
+  - name: "Qompass AI"
+version: 0.3.1
+date-released: 2026-12-08
+repository-code: "https://github.com/Qompass/seahawk"
+license: Apache-2.0
