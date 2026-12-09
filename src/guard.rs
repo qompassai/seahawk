@@ -15,6 +15,15 @@
 //!   token is stripped from the frame before forwarding, so it
 //!   exists nowhere downstream — not in handler state, not in the
 //!   op log, not at Epic's server.
+//! - `ping` is Seahawk's exception to the fleet's public-liveness
+//!   shape (Owner ruling 2026-12-09): this server stays fully
+//!   behind auth. A modern-era `ping` (the `_meta` fields the SDK
+//!   itself validates) is answered with `{}` at the guard only
+//!   after the agent token authenticates; an unauthenticated
+//!   modern `ping` draws the same `-32001` refusal as any other
+//!   unauthenticated call. A non-modern `ping` forwards untouched,
+//!   so the SDK's era refusals (`-32022` legacy, `-32602`
+//!   missing/malformed `_meta`) are preserved exactly.
 //! - Forwarded requests run through the sequencer `Ordering`:
 //!   downstream is a single stateful editor session, so requests
 //!   are forwarded one settle at a time, in arrival order, and
@@ -176,6 +185,45 @@ async fn guard_error(
 ) {
     ordering.wait_for_drain().await;
     write_frame(stdout, &error_frame(id, code, message, data));
+}
+
+/// Sends a guard-answered result frame, waiting (bounded) for
+/// outstanding responses first so wires stay ordered.
+async fn guard_answer(
+    ordering: &Ordering,
+    stdout: &Arc<Mutex<std::io::Stdout>>,
+    id: &Value,
+    result: Value,
+) {
+    ordering.wait_for_drain().await;
+    write_frame(
+        stdout,
+        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+    );
+}
+
+/// Whether a frame's `params._meta` carries the modern era's
+/// required fields, as the SDK validates them on every forwarded
+/// request: `io.modelcontextprotocol/protocolVersion` naming a
+/// supported version, and
+/// `io.modelcontextprotocol/clientCapabilities` present as an
+/// object.
+fn ping_is_modern(frame: &Value) -> bool {
+    let Some(meta) = frame
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let version_ok = meta
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(Value::as_str)
+        .is_some_and(|v| SUPPORTED_YEARS.contains(&v));
+    let caps_ok = meta
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .is_some_and(Value::is_object);
+    version_ok && caps_ok
 }
 
 /// The outcome of an authentication attempt on one frame.
@@ -369,8 +417,28 @@ pub async fn guard_incoming<W>(
                 )
                 .await;
             }
-            Some("server/discover") | Some("ping") => {
+            Some("server/discover") => {
                 forward(&mut to_sdk, &ordering, &frame).await;
+            }
+            Some("ping") => {
+                let mut frame = frame;
+                if ping_is_modern(&frame) {
+                    // Fully behind auth (Owner ruling 2026-12-09):
+                    // the guard answers a modern ping only for an
+                    // authenticated agent; any other modern ping
+                    // draws the standard `-32001` refusal. A
+                    // non-modern ping forwards untouched, keeping
+                    // the SDK's era refusals exactly.
+                    match authenticate(&mut frame, &auth) {
+                        Auth::Ok => guard_answer(&ordering, &stdout, &id, json!({})).await,
+                        outcome => {
+                            refuse_unauthorized(&ordering, &stdout, &auth, &frame, &id, outcome)
+                                .await
+                        }
+                    }
+                } else {
+                    forward(&mut to_sdk, &ordering, &frame).await;
+                }
             }
             Some("tools/list") => {
                 let mut frame = frame;
