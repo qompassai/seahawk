@@ -16,6 +16,8 @@
 //! execute_enabled = ["AutomationTestToolset.AutomationTestToolset.RunTests"]
 //! actuate_enabled = ["gui.blender.actuate"]
 //! class_overrides = { "Some.Toolset.Tool" = "write" }
+//! write_content_roots = ["/Game"]
+//! write_destructive_enabled = ["editor_toolset.toolsets.asset.AssetTools.delete"]
 //!
 //! [[gui.apps]]
 //! name = "blender"
@@ -55,6 +57,14 @@ pub const MAX_GUI_APPS: usize = 32;
 pub const MAX_GUI_APP_NAME_CHARS: usize = 32;
 pub const MAX_WINDOW_MATCHES_PER_APP: usize = 8;
 pub const MAX_WINDOW_MATCH_CHARS: usize = 128;
+/// Bounds for the write-class policy lists (E-5 cure).
+pub const MAX_WRITE_CONTENT_ROOTS: usize = 32;
+pub const MAX_WRITE_FILE_ROOTS: usize = 32;
+pub const MAX_WRITE_POLICY_TOOLS: usize = 512;
+/// The content root write calls are confined to when
+/// `policy.write_content_roots` is absent: the project's own
+/// content mount.
+pub const DEFAULT_WRITE_CONTENT_ROOT: &str = "/Game";
 
 #[derive(Debug, Deserialize)]
 struct RawConfig {
@@ -539,6 +549,19 @@ struct RawPolicy {
     actuate_enabled: Vec<String>,
     #[serde(default)]
     class_overrides: HashMap<String, String>,
+    /// Write-class policy (E-5 cure). `None` (key absent) means
+    /// the default content root; a present list is taken as
+    /// written, empty included.
+    #[serde(default)]
+    write_content_roots: Option<Vec<String>>,
+    #[serde(default)]
+    write_file_roots: Vec<String>,
+    #[serde(default)]
+    write_destructive_enabled: Vec<String>,
+    #[serde(default)]
+    write_destructive_tools: Vec<String>,
+    #[serde(default)]
+    write_property_writer_tools: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,6 +606,26 @@ pub struct Config {
     pub actuate_enabled: HashSet<String>,
     /// Per-tool class overrides, lowercased name → class.
     pub class_overrides: HashMap<String, ToolClass>,
+    /// Write-class policy (E-5 cure, 2026-12-09): UE package
+    /// roots a brokered write call's path arguments must stay
+    /// under, compared segment-wise and case-insensitively.
+    /// Defaults to ["/Game"]; an explicitly empty list means no
+    /// content path is writable.
+    pub write_content_roots: Vec<String>,
+    /// Filesystem roots a brokered write call's file-path
+    /// arguments must stay under. Empty (the default) refuses
+    /// file-path arguments in write calls.
+    pub write_file_roots: Vec<PathBuf>,
+    /// Destructive-subclass write tools the operator has
+    /// enabled under the two-key rule, lowercased.
+    pub write_destructive_enabled: HashSet<String>,
+    /// Operator ADDITIONS to the compiled-in destructive-write
+    /// table (`model::DESTRUCTIVE_WRITE_TOOLS`), lowercased.
+    /// There is no removal key: membership can only grow.
+    pub write_destructive_tools: HashSet<String>,
+    /// Operator ADDITIONS to the compiled-in property-writer
+    /// table (`model::PROPERTY_WRITER_TOOLS`), lowercased.
+    pub write_property_writer_tools: HashSet<String>,
     /// GUI applications registered for the S4 host-GUI provider,
     /// in policy order.
     pub gui_apps: Vec<GuiApp>,
@@ -687,6 +730,30 @@ impl Config {
             }
             class_overrides.insert(name.to_lowercase(), class);
         }
+        for (key, list) in [
+            (
+                "write_destructive_enabled",
+                &raw.policy.write_destructive_enabled,
+            ),
+            (
+                "write_destructive_tools",
+                &raw.policy.write_destructive_tools,
+            ),
+            (
+                "write_property_writer_tools",
+                &raw.policy.write_property_writer_tools,
+            ),
+        ] {
+            if list.len() > MAX_WRITE_POLICY_TOOLS {
+                bail!(
+                    "config: policy.{key} carries {} entries; the bound is \
+                     {MAX_WRITE_POLICY_TOOLS}",
+                    list.len()
+                );
+            }
+        }
+        let write_content_roots = parse_write_content_roots(&raw.policy)?;
+        let write_file_roots = parse_write_file_roots(&raw.policy)?;
         let blender = match &raw.blender {
             Some(raw_blender) => Some(parse_blender(raw_blender)?),
             None => None,
@@ -742,6 +809,26 @@ impl Config {
                 .map(|n| n.to_lowercase())
                 .collect(),
             class_overrides,
+            write_content_roots,
+            write_file_roots,
+            write_destructive_enabled: raw
+                .policy
+                .write_destructive_enabled
+                .iter()
+                .map(|n| n.to_lowercase())
+                .collect(),
+            write_destructive_tools: raw
+                .policy
+                .write_destructive_tools
+                .iter()
+                .map(|n| n.to_lowercase())
+                .collect(),
+            write_property_writer_tools: raw
+                .policy
+                .write_property_writer_tools
+                .iter()
+                .map(|n| n.to_lowercase())
+                .collect(),
             gui_apps,
             vision,
             tooling,
@@ -823,6 +910,83 @@ impl Config {
         self.actuate_enabled.contains(&tool_name.to_lowercase())
     }
 
+    pub fn write_destructive_is_enabled(&self, tool_name: &str) -> bool {
+        self.write_destructive_enabled
+            .contains(&tool_name.to_lowercase())
+    }
+
+    /// Whether a write-class tool belongs to the destructive
+    /// subclass: the compiled-in census table plus operator
+    /// additions. Membership can only grow — there is no policy
+    /// key that removes a compiled-in member.
+    pub fn write_is_destructive(&self, tool_name: &str) -> bool {
+        crate::model::destructive_write_class(tool_name)
+            || self
+                .write_destructive_tools
+                .contains(&tool_name.to_lowercase())
+    }
+
+    /// Whether a write-class tool is a generic property writer:
+    /// the compiled-in table plus operator additions.
+    pub fn write_is_property_writer(&self, tool_name: &str) -> bool {
+        crate::model::property_writer_class(tool_name)
+            || self
+                .write_property_writer_tools
+                .contains(&tool_name.to_lowercase())
+    }
+
+    /// Whether a normalized UE package path sits under one of
+    /// the write content roots (segment-wise prefix,
+    /// case-insensitive: UE mounts do not distinguish case, so
+    /// the confinement must not either).
+    pub fn write_content_allows(&self, package_path: &str) -> bool {
+        self.write_content_roots.iter().any(|root| {
+            package_path.eq_ignore_ascii_case(root)
+                || (package_path.len() > root.len()
+                    && package_path.as_bytes()[root.len()] == b'/'
+                    && package_path[..root.len()].eq_ignore_ascii_case(root))
+        })
+    }
+
+    /// Whether a filesystem path sits under one of the write
+    /// file roots. Lexical normalization first (the
+    /// BlenderConfig discipline); then, for the longest prefix
+    /// of the path that exists on disk, the canonical form of
+    /// the resolved path must also stay under a root — a
+    /// symlink inside a root pointing outside does not pass
+    /// (the P-7 lesson, applied to this surface).
+    pub fn write_file_allows(&self, path: &Path) -> bool {
+        let Some(normalized) = normalize_path(path) else {
+            return false;
+        };
+        let under = |candidate: &PathBuf| {
+            self.write_file_roots.iter().any(|root| {
+                normalize_path(root).is_some_and(|r| candidate.starts_with(&r))
+                    || root.canonicalize().is_ok_and(|r| candidate.starts_with(&r))
+            })
+        };
+        if !under(&normalized) {
+            return false;
+        }
+        let mut probe = normalized.clone();
+        loop {
+            if probe.exists() {
+                let Ok(canon) = probe.canonicalize() else {
+                    // An existing path whose canonical form
+                    // cannot be read is not confinable: refuse.
+                    return false;
+                };
+                let rest = normalized
+                    .strip_prefix(&probe)
+                    .unwrap_or_else(|_| Path::new(""));
+                return under(&canon.join(rest));
+            }
+            if !probe.pop() {
+                return true;
+            }
+        }
+    }
+
     /// A configured tooling entry by id (D-230 wiring).
     pub fn tooling_entry(&self, id: ToolingId) -> Option<&ToolingEntry> {
         self.tooling.iter().find(|entry| entry.id == id)
@@ -852,6 +1016,66 @@ fn valid_gui_app_name(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Validates `policy.write_content_roots`: UE package roots.
+/// An absent key yields the default project root; a present
+/// list is taken as written (empty = no content path is
+/// writable). Each root must be a named mount path — leading
+/// `/`, no trailing slash, no `.`/`..` segments; a bare `/`
+/// would name every mount and is refused as mis-authored.
+fn parse_write_content_roots(raw: &RawPolicy) -> anyhow::Result<Vec<String>> {
+    let Some(list) = &raw.write_content_roots else {
+        return Ok(vec![DEFAULT_WRITE_CONTENT_ROOT.to_string()]);
+    };
+    if list.len() > MAX_WRITE_CONTENT_ROOTS {
+        bail!(
+            "config: policy.write_content_roots carries {} entries; the bound is \
+             {MAX_WRITE_CONTENT_ROOTS}",
+            list.len()
+        );
+    }
+    let mut roots = Vec::new();
+    for root in list {
+        let trimmed = root.trim().trim_end_matches('/');
+        if trimmed.len() < 2
+            || !trimmed.starts_with('/')
+            || trimmed.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            bail!(
+                "config: policy.write_content_roots entry {root:?} is not a named \
+                 mount root (expected e.g. \"/Game\")"
+            );
+        }
+        roots.push(trimmed.to_string());
+    }
+    Ok(roots)
+}
+
+/// Validates `policy.write_file_roots`: filesystem roots for
+/// file-path arguments in write calls. Roots must be absolute;
+/// they are compared after lexical normalization (and, for
+/// existing paths, canonicalization) in `write_file_allows`.
+fn parse_write_file_roots(raw: &RawPolicy) -> anyhow::Result<Vec<PathBuf>> {
+    if raw.write_file_roots.len() > MAX_WRITE_FILE_ROOTS {
+        bail!(
+            "config: policy.write_file_roots carries {} entries; the bound is \
+             {MAX_WRITE_FILE_ROOTS}",
+            raw.write_file_roots.len()
+        );
+    }
+    let mut roots = Vec::new();
+    for root in &raw.write_file_roots {
+        let path = PathBuf::from(root);
+        if !path.is_absolute() {
+            bail!(
+                "config: policy.write_file_roots entry {root:?} is not absolute; \
+                 a relative root cannot confine anything"
+            );
+        }
+        roots.push(path);
+    }
+    Ok(roots)
 }
 
 /// Validates the `[[tooling]]` entries. Commands are operator
@@ -1496,5 +1720,118 @@ mod tests {
         assert!(!blender.path_allowed(BlenderRoot::Open, Path::new("work/scene.blend")));
         // A sibling sharing a string prefix is not inside.
         assert!(!blender.path_allowed(BlenderRoot::Open, Path::new("/tmp/workshop/scene.blend")));
+    }
+
+    // -------------------------------------------------------
+    // Write-class policy (E-5 cure, 2026-12-09)
+    // -------------------------------------------------------
+
+    #[test]
+    fn write_policy_defaults() {
+        let cfg = Config::parse(MINIMAL).expect("minimal config");
+        assert_eq!(cfg.write_content_roots, vec!["/Game".to_string()]);
+        assert!(cfg.write_file_roots.is_empty());
+        assert!(cfg.write_destructive_enabled.is_empty());
+        // The compiled-in subclass tables hold with no policy.
+        assert!(cfg.write_is_destructive("editor_toolset.toolsets.asset.AssetTools.delete"));
+        assert!(
+            cfg.write_is_property_writer(
+                "editor_toolset.toolsets.object.ObjectTools.set_properties"
+            )
+        );
+        assert!(!cfg.write_is_destructive("editor_toolset.toolsets.asset.AssetTools.save_assets"));
+    }
+
+    #[test]
+    fn write_content_roots_validation() {
+        // Relative, bare-slash, and traversal roots are refused
+        // at load: a mis-authored root cannot widen the gate.
+        for bad in ["Game", "/", "/Game/../Engine", "/Game/./Foo"] {
+            let text = format!(
+                "[server]\nagent_token = \"x\"\n[policy]\nwrite_content_roots = [\"{bad}\"]\n"
+            );
+            assert!(
+                Config::parse(&text).is_err(),
+                "root {bad:?} must be refused"
+            );
+        }
+        // An explicitly empty list is the operator's lockdown:
+        // no content path is writable.
+        let text = "[server]\nagent_token = \"x\"\n[policy]\nwrite_content_roots = []\n";
+        let cfg = Config::parse(text).expect("empty roots parse");
+        assert!(cfg.write_content_roots.is_empty());
+        assert!(!cfg.write_content_allows("/Game/Foo"));
+    }
+
+    #[test]
+    fn write_content_allows_is_segment_wise() {
+        let cfg = Config::parse(MINIMAL).expect("minimal config");
+        assert!(cfg.write_content_allows("/Game"));
+        assert!(cfg.write_content_allows("/Game/Foo/Bar"));
+        // UE mounts do not distinguish case; neither does the
+        // confinement.
+        assert!(cfg.write_content_allows("/game/foo"));
+        // A sibling sharing a string prefix is not inside.
+        assert!(!cfg.write_content_allows("/GameX/Foo"));
+        assert!(!cfg.write_content_allows("/Engine/Foo"));
+    }
+
+    #[test]
+    fn write_file_roots_must_be_absolute() {
+        let text =
+            "[server]\nagent_token = \"x\"\n[policy]\nwrite_file_roots = [\"relative/dir\"]\n";
+        assert!(Config::parse(text).is_err());
+    }
+
+    #[test]
+    fn write_file_allows_confines() {
+        let text = "[server]\nagent_token = \"x\"\n[policy]\nwrite_file_roots = [\"/tmp/seahawk-export\"]\n";
+        let cfg = Config::parse(text).expect("config");
+        assert!(cfg.write_file_allows(Path::new("/tmp/seahawk-export/shot.fbx")));
+        assert!(cfg.write_file_allows(Path::new("/tmp/seahawk-export/a/b/c.fbx")));
+        assert!(!cfg.write_file_allows(Path::new("/etc/passwd")));
+        // Traversal spelling is normalized before the check.
+        assert!(!cfg.write_file_allows(Path::new("/tmp/seahawk-export/../etc/x")));
+        // A sibling sharing a string prefix is not inside.
+        assert!(!cfg.write_file_allows(Path::new("/tmp/seahawk-export2/x")));
+        // Relative paths never allowed.
+        assert!(!cfg.write_file_allows(Path::new("exports/shot.fbx")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_allows_refuses_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("seahawk-write-roots-test-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        symlink(&outside, root.join("link")).expect("symlink");
+        let text = format!(
+            "[server]\nagent_token = \"x\"\n[policy]\nwrite_file_roots = [\"{}\"]\n",
+            root.display()
+        );
+        let cfg = Config::parse(&text).expect("config");
+        // Through the symlink the path leaves the root, even
+        // though its spelling is inside it.
+        assert!(!cfg.write_file_allows(&root.join("link").join("evil.fbx")));
+        assert!(cfg.write_file_allows(&root.join("direct.fbx")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_destructive_membership_only_grows() {
+        let text = "[server]\nagent_token = \"x\"\n[policy]\nwrite_destructive_tools = [\"EditorToolset.EditorAppToolset.SelectActors\"]\n";
+        let cfg = Config::parse(text).expect("config");
+        // The operator addition holds...
+        assert!(cfg.write_is_destructive("EditorToolset.EditorAppToolset.SelectActors"));
+        // ...and the compiled-in members are still members:
+        // no policy key removed them.
+        assert!(cfg.write_is_destructive("editor_toolset.toolsets.asset.AssetTools.delete"));
+        assert!(cfg.write_is_property_writer(
+            "editor_toolset.toolsets.object.ObjectTools.reset_properties"
+        ));
     }
 }

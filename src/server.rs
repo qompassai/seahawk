@@ -1094,6 +1094,7 @@ impl SeahawkServer {
             &ToolKnowledge::Classified(&record),
             &self.config,
             operator_token_ok,
+            args,
         ) {
             return Ok(refuse(code, &message, Some(class)));
         }
@@ -1639,6 +1640,7 @@ impl SeahawkServer {
             &ToolKnowledge::Classified(&record),
             &self.config,
             operator_token_ok,
+            args,
         ) {
             return Ok(refuse(code, &message, Some(class)));
         }
@@ -1911,7 +1913,7 @@ impl SeahawkServer {
             (Some(token), Some(digest)) => token_matches(token, digest),
             _ => false,
         };
-        match policy::decide(&knowledge, &self.config, operator_ok) {
+        match policy::decide(&knowledge, &self.config, operator_ok, &arguments) {
             Decision::Refuse { code, message } => {
                 let class = match &knowledge {
                     ToolKnowledge::Classified(record) => Some(record.class.as_str()),
@@ -2015,6 +2017,7 @@ impl SeahawkServer {
             &ToolKnowledge::Classified(&record),
             &self.config,
             operator_ok,
+            &arguments,
         ) {
             self.oplog.record(
                 &tool_name,
@@ -2431,6 +2434,7 @@ impl SeahawkServer {
             &ToolKnowledge::Classified(&record),
             &self.config,
             operator_ok,
+            args,
         ) {
             Decision::Allow => Ok(()),
             Decision::Refuse { code, message } => {
