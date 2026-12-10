@@ -1,0 +1,5 @@
+/target
+
+# Nix flake build outputs
+result
+.direnv/
