@@ -6,8 +6,14 @@
 //!   typed `-32022`; the connection stays up.
 //! - Malformed JSON draws `-32700`; non-object frames `-32600`;
 //!   unknown methods `-32601`. Notifications are dropped silently.
-//! - Only `server/discover`, `ping`, `tools/list`, and `tools/call`
-//!   frames reach the SDK, and only after authentication:
+//! - Only `server/discover`, `ping`, `tools/list`, `tools/call`,
+//!   `resources/list`, and `resources/read` frames reach the SDK,
+//!   and only after authentication (the resources methods ride the
+//!   same discipline as their tools counterparts: `resources/list`
+//!   follows the `tools/list` token rule, and `resources/read` is
+//!   shape-validated — a missing or non-string `uri` draws the
+//!   baseline `-32602` at the guard — then authenticated exactly
+//!   like `tools/call`):
 //!   `tools/call` frames must carry the agent token in
 //!   `params._meta["seahawk/agent_token"]`. A missing or wrong token
 //!   draws a typed `-32001` refusal and an op-log entry; the frame
@@ -277,6 +283,12 @@ async fn refuse_unauthorized(
         .get("params")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            frame
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("<unknown>");
     auth.oplog.record(
         tool,
@@ -452,6 +464,54 @@ pub async fn guard_incoming<W>(
                     }
                 } else {
                     forward(&mut to_sdk, &ordering, &frame).await;
+                }
+            }
+            Some("resources/list") => {
+                let mut frame = frame;
+                if frame.get("params").is_none() {
+                    frame["params"] = json!({});
+                }
+                if auth.require_token_for_list {
+                    match authenticate(&mut frame, &auth) {
+                        Auth::Ok => forward(&mut to_sdk, &ordering, &frame).await,
+                        outcome => {
+                            refuse_unauthorized(&ordering, &stdout, &auth, &frame, &id, outcome)
+                                .await
+                        }
+                    }
+                } else {
+                    forward(&mut to_sdk, &ordering, &frame).await;
+                }
+            }
+            Some("resources/read") => {
+                let mut frame = frame;
+                // Shape first (the pilot's guard rule): a read
+                // without a string `uri` is refused at the guard
+                // with the baseline -32602, before authentication
+                // or the SDK. A well-shaped read authenticates
+                // exactly like a tools/call.
+                let shaped = frame
+                    .get("params")
+                    .and_then(|p| p.get("uri"))
+                    .is_some_and(Value::is_string);
+                if !shaped {
+                    guard_error(
+                        &ordering,
+                        &stdout,
+                        &id,
+                        -32602,
+                        "resources/read requires a uri",
+                        None,
+                    )
+                    .await;
+                } else {
+                    match authenticate(&mut frame, &auth) {
+                        Auth::Ok => forward(&mut to_sdk, &ordering, &frame).await,
+                        outcome => {
+                            refuse_unauthorized(&ordering, &stdout, &auth, &frame, &id, outcome)
+                                .await
+                        }
+                    }
                 }
             }
             Some("tools/call") => {

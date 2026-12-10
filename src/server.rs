@@ -16,14 +16,16 @@ use std::time::Instant;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    ResourceContents, ServerCapabilities, Tool, ToolAnnotations,
 };
 use rmcp::{ErrorData as McpError, RoleServer};
 use serde_json::{Map, Value, json};
 
 use crate::acquisition::{self, Mode, Transport, WorkRecord};
+use crate::app;
 use crate::blender::BlenderClient;
 use crate::config::{BlenderRoot, Config, ToolingId, VisionRoute};
 use crate::downstream::Downstream;
@@ -370,16 +372,25 @@ impl SeahawkServer {
             .destructive(false)
             .idempotent(true)
             .open_world(false);
-        let mut status_schema = Map::new();
-        status_schema.insert("type".to_string(), json!("object"));
-        status_schema.insert("properties".to_string(), Value::Object(Map::new()));
+        // The MCP Apps link (SEP-1865): seahawk_status is the
+        // dashboard's backing tool, so its DEFINITION carries
+        // `_meta.ui.resourceUri` (hosts read the link from
+        // tools/list). The tool's results are untouched — the
+        // degradation rule is structural.
+        let mut status_tool = Tool::new(
+            NATIVE_STATUS,
+            "Broker status (read-class): downstream reachability, surface counts, execute policy, op-log health. Does not connect downstream.",
+            Arc::new({
+                let mut status_schema = Map::new();
+                status_schema.insert("type".to_string(), json!("object"));
+                status_schema.insert("properties".to_string(), Value::Object(Map::new()));
+                status_schema
+            }),
+        )
+        .with_annotations(annotations.clone());
+        status_tool.meta = Some(app::tool_ui_meta());
         vec![
-            Tool::new(
-                NATIVE_STATUS,
-                "Broker status (read-class): downstream reachability, surface counts, execute policy, op-log health. Does not connect downstream.",
-                Arc::new(status_schema),
-            )
-            .with_annotations(annotations.clone()),
+            status_tool,
             Tool::new(
                 NATIVE_SURFACE,
                 "Brokered tool surface (read-class): every downstream tool exposed, with its class, plus withheld unclassified tools and skipped toolsets. Connects downstream if needed.",
@@ -1769,6 +1780,70 @@ impl SeahawkServer {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Assemble the dashboard payload at resource-read time:
+    /// the broker status (the exact value `seahawk_status`
+    /// returns as its structured content), a fresh downstream
+    /// surface census grouped by toolset with per-class counts,
+    /// and the recent op-log entries. The census attempt is the
+    /// read's deliberate bound: one downstream surface build
+    /// (cached by the downstream client after the first build);
+    /// when the downstream is unavailable the surface is `null`
+    /// and the dashboard renders the broker half with the
+    /// outage stated, never a partial or stale census.
+    async fn dashboard_payload(&self) -> Value {
+        let status = self
+            .status_result()
+            .structured_content
+            .unwrap_or_else(|| json!({}));
+        let surface = match self.surface_snapshot().await {
+            Some(surface) => {
+                let mut toolsets: Vec<Value> = Vec::new();
+                for tool in &surface.tools {
+                    let entry = toolsets.iter_mut().find(|entry: &&mut Value| {
+                        entry["name"].as_str() == Some(tool.toolset.as_str())
+                    });
+                    let entry = match entry {
+                        Some(entry) => entry,
+                        None => {
+                            toolsets.push(json!({
+                                "name": tool.toolset,
+                                "total": 0,
+                                "read": 0,
+                                "write": 0,
+                                "actuate": 0,
+                                "execute": 0,
+                            }));
+                            toolsets.last_mut().expect("just pushed")
+                        }
+                    };
+                    entry["total"] = json!(entry["total"].as_u64().unwrap_or(0) + 1);
+                    entry[tool.class.as_str()] =
+                        json!(entry[tool.class.as_str()].as_u64().unwrap_or(0) + 1);
+                }
+                toolsets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                json!({
+                    "counts": {
+                        "read": surface.count(ToolClass::Read),
+                        "write": surface.count(ToolClass::Write),
+                        "actuate": surface.count(ToolClass::Actuate),
+                        "execute": surface.count(ToolClass::Execute),
+                    },
+                    "toolsets": toolsets,
+                    "skipped_toolsets": surface.skipped_toolsets,
+                    "unclassified_withheld": surface.unclassified_names,
+                })
+            }
+            None => Value::Null,
+        };
+        let entries = self.oplog.read_recent(20);
+        json!({
+            "status": status,
+            "surface": surface,
+            "oplog": {"entries": entries},
+            "generated_by": "seahawk broker-dashboard (MCP Apps)",
+        })
     }
 
     fn status_result(&self) -> CallToolResult {
@@ -4709,7 +4784,14 @@ impl ServerHandler for SeahawkServer {
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2026_07_28;
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        info.capabilities = capabilities;
         info.server_info = server_info;
         info.instructions = Some(
             "Seahawk brokers Unreal Engine's editor MCP server. Every tools/call must \
@@ -4790,6 +4872,41 @@ impl ServerHandler for SeahawkServer {
             tools,
             ..Default::default()
         })
+    }
+
+    async fn list_resources(
+        &self,
+        _params: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult {
+            resources: vec![app::dashboard_resource()],
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri != app::DASHBOARD_URI {
+            return Err(McpError::invalid_params(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        let payload = self.dashboard_payload().await;
+        let html = app::render_dashboard(&payload);
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: app::DASHBOARD_URI.to_string(),
+                mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                text: html,
+                meta: Some(app::resource_ui_meta()),
+            }])
+            .into(),
+        )
     }
 
     async fn call_tool(

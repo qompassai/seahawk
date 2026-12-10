@@ -61,6 +61,7 @@
 //! the estate's class + decide() discipline.
 
 pub mod acquisition;
+pub mod app;
 pub mod blender;
 pub mod config;
 pub mod downstream;
