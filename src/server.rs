@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ServerCapabilities,
     ServerConfig as RmcpServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
@@ -22,6 +23,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::app;
 use crate::audit::Audit;
 use crate::bridge::Bridge;
 use crate::gated::Plans;
@@ -198,9 +200,55 @@ fn rmcp_tools() -> Result<Vec<Tool>, String> {
         .cloned()
         .unwrap_or_default()
     {
-        out.push(serde_json::from_value(def).map_err(|e| format!("tool definition: {e}"))?);
+        let mut tool: Tool =
+            serde_json::from_value(def).map_err(|e| format!("tool definition: {e}"))?;
+        // The MCP Apps link (SEP-1865): hosts read it from the
+        // blend_file_summary DEFINITION in tools/list to prefetch
+        // and render the scene-summary App. Results are unchanged.
+        if tool.name == "blend_file_summary" {
+            tool.meta = Some(app::tool_ui_meta());
+        }
+        out.push(tool);
     }
     Ok(out)
+}
+
+/// One backing-tool call for the Apps snapshot: its value, or its
+/// typed error carried as data (a Blender that is not running is a
+/// state the view renders, not a render failure).
+async fn snapshot_call(server: &GateServer, name: &str, args: Map<String, Value>) -> Value {
+    match server.call_tool(name, &args).await {
+        Ok(out) => out.value,
+        Err(msg) => serde_json::json!({"error": msg}),
+    }
+}
+
+/// Assemble the scene-summary snapshot at read time from the
+/// backing read tools. Cost bound: four summary calls plus
+/// `object_summary` for at most `app::OBJECT_DETAIL_MAX` objects
+/// named by the collection tree — never a full census, never a
+/// render, never viewport pixels.
+async fn scene_snapshot(server: &GateServer) -> Value {
+    let empty = Map::new();
+    let bridge_status = snapshot_call(server, "bridge_status", empty.clone()).await;
+    let blend_file_summary = snapshot_call(server, "blend_file_summary", empty.clone()).await;
+    let collection_summary = snapshot_call(server, "collection_summary", empty.clone()).await;
+    let lock_status = snapshot_call(server, "lock_status", empty).await;
+    let mut object_summaries = Vec::new();
+    for name in app::object_names_from_collections(&collection_summary) {
+        let mut args = Map::new();
+        args.insert("name".to_string(), Value::String(name.clone()));
+        let summary = snapshot_call(server, "object_summary", args).await;
+        object_summaries.push(serde_json::json!({"name": name, "summary": summary}));
+    }
+    serde_json::json!({
+        "bridge_status": bridge_status,
+        "blend_file_summary": blend_file_summary,
+        "collection_summary": collection_summary,
+        "lock_status": lock_status,
+        "object_summaries": object_summaries,
+        "generated_by": "blender-gate scene-summary (MCP Apps)",
+    })
 }
 
 impl ServerHandler for GateHandler {
@@ -209,11 +257,52 @@ impl ServerHandler for GateHandler {
     }
 
     fn get_info(&self) -> RmcpServerConfig {
-        RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "blender-gate",
-                env!("CARGO_PKG_VERSION"),
-            ))
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        RmcpServerConfig::new(capabilities).with_server_info(Implementation::new(
+            "blender-gate",
+            env!("CARGO_PKG_VERSION"),
+        ))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult {
+            resources: vec![app::scene_resource()],
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        if request.uri != app::SCENE_URI {
+            return Err(ErrorData::invalid_params(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        let payload = scene_snapshot(&self.server).await;
+        let html = app::render_scene_summary(&payload);
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: app::SCENE_URI.to_string(),
+                mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                text: html,
+                meta: Some(app::resource_ui_meta()),
+            }])
+            .into(),
+        )
     }
 
     async fn list_tools(

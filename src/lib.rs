@@ -5,6 +5,7 @@
 //! pass freely; writes serialize through the add-on's single-writer
 //! session lock. See README.md and PROTOCOL.md.
 
+pub mod app;
 pub mod audit;
 pub mod bridge;
 pub mod decide;

@@ -1,6 +1,6 @@
 [package]
 name = "blender-gate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room Rust MCP server for a live Blender instance: read tools, a single-writer session lock, and a decide()-gated execute_code"
 license = "Apache-2.0"

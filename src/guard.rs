@@ -40,6 +40,7 @@ pub const MAX_LINE_BYTES: usize = 1_048_576;
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+const INVALID_PARAMS: i32 = -32602;
 
 /// Stdout shared by the guard (its own error frames) and the pump
 /// (SDK responses); one line is written per lock, never interleaved.
@@ -157,6 +158,25 @@ fn classify(line: &[u8]) -> Action {
     }
     let id = object.get("id").cloned().unwrap_or(Value::Null);
     let method = object.get("method").and_then(Value::as_str).unwrap_or("");
+    // Resources (the MCP Apps enabling fix, pilot pattern): a
+    // well-shaped `resources/list` / `resources/read` forwards to
+    // the SDK like any other modern frame; a `resources/read`
+    // without a string `uri` is refused here at the guard, the way
+    // the pilot's guard shape-validates it — the handler owns the
+    // unknown-URI refusal, never the guard.
+    if method == "resources/read" {
+        let uri_ok = object
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .is_some_and(Value::is_string);
+        if !uri_ok {
+            return Action::Respond(error_frame(
+                id,
+                INVALID_PARAMS,
+                "resources/read requires a uri",
+            ));
+        }
+    }
     if method == "initialize" {
         let requested = object
             .get("params")
@@ -396,6 +416,23 @@ mod tests {
     }
 
     #[test]
+    fn resources_read_without_a_uri_is_refused_at_the_guard() {
+        for frame in [
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"id\":1,\"method\":\"resources/read\"}",
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":7}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS);
+                    assert_eq!(f["error"]["message"], "resources/read requires a uri");
+                }
+                other => panic!("expected guard refusal for {frame}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn modern_frames_forward_verbatim() {
         for frame in [
             "{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{}}}",
@@ -403,6 +440,8 @@ mod tests {
             "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_status\",\"arguments\":{},\"_meta\":{}}}",
             "{\"id\":4,\"method\":\"ping\",\"params\":{\"_meta\":{}}}",
             "{\"id\":5,\"method\":\"prompts/list\",\"params\":{\"_meta\":{}}}",
+            "{\"id\":6,\"method\":\"resources/list\",\"params\":{\"_meta\":{}}}",
+            "{\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://blender-gate/scene-summary\",\"_meta\":{}}}",
         ] {
             match classify_str(frame) {
                 Action::Forward(bytes) => assert_eq!(bytes, frame.as_bytes()),
