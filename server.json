@@ -5,10 +5,7 @@
       "ai.qompass/identity": {
         "about": "https://qompass.ai/about",
         "contact": "mailto:map@qompass.ai",
-        "cratesIoMaintainer": "https://crates.io/users/PhaedrusFlow",
-        "githubMaintainer": "https://github.com/PhaedrusFlow",
         "githubOrganization": "https://github.com/qompassai",
-        "gitlabMaintainer": "https://gitlab.com/PhaedrusFlow",
         "huggingFace": "https://huggingface.co/qompass",
         "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
         "orcid": "https://orcid.org/0000-0002-0302-4812",
