@@ -536,8 +536,22 @@ pub async fn guard_incoming<W>(
             }
         }
     }
-    // Input closed: let outstanding work drain, then end.
+    // Input closed: let outstanding work drain, then shut the
+    // duplex write side down explicitly. Dropping this write half
+    // is NOT enough: `tokio::io::split` halves share the duplex
+    // stream through an `Arc`, and the response pump holds the
+    // read half, so a bare drop never closes the stream and the
+    // SDK never sees EOF (the orphan flaw, 2026-12-14). An
+    // explicit `shutdown()` is what delivers EOF to the service.
     ordering.wait_for_drain().await;
+    if let Err(err) = to_sdk.shutdown().await {
+        // Best-effort, justified: the SDK side may already be
+        // gone (client-initiated teardown racing stdin EOF). The
+        // session is ending either way; `main` also cancels the
+        // service when this task completes, so a failed shutdown
+        // here cannot strand the process.
+        eprintln!("seahawk: duplex shutdown after stdin EOF failed: {err}");
+    }
 }
 
 /// Forwards one frame into the SDK duplex, running the sequencer:
