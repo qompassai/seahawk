@@ -13,7 +13,9 @@
 //!
 //! Usage: `seahawk [--profile <spec>] [config.toml]` — config
 //! path from the positional argument, else `$SEAHAWK_CONFIG`,
-//! else `./seahawk.toml`. The tool-surface profile (D-934)
+//! else `$XDG_CONFIG_HOME/seahawk/seahawk.toml` (with
+//! `$XDG_CONFIG_HOME` itself falling back to `~/.config`). The
+//! tool-surface profile (D-934)
 //! resolves `--profile` → `$SEAHAWK_TOOL_PROFILE` → the config
 //! file's `tool_profile` → default `core`.
 
@@ -39,8 +41,8 @@ struct LaunchArgs {
 }
 
 /// Parses the launch line: `seahawk [--profile <spec>] [config.toml]`.
-/// The config path falls back to `$SEAHAWK_CONFIG`, then to
-/// `./seahawk.toml`, exactly as before profiles existed.
+/// The config path falls back to `$SEAHAWK_CONFIG`, then to the
+/// XDG config home (see `resolve_config_path`).
 /// Unknown or repeated arguments are refused (fail-closed): a
 /// mistyped launch line must never silently start a differently
 /// scoped broker.
@@ -93,19 +95,36 @@ fn parse_launch_args() -> anyhow::Result<LaunchArgs> {
     })
 }
 
+/// The XDG config home: `$XDG_CONFIG_HOME` when set and
+/// non-empty, else `~/.config` (the XDG default, resolved from
+/// `$HOME`, matching the `HOME` pattern used elsewhere in this
+/// tree). `None` only when neither source names a directory.
+fn xdg_config_home() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".config"))
+}
+
 fn resolve_config_path() -> anyhow::Result<PathBuf> {
     if let Ok(path) = std::env::var("SEAHAWK_CONFIG")
         && !path.is_empty()
     {
         return Ok(PathBuf::from(path));
     }
-    let local = PathBuf::from("seahawk.toml");
-    if local.exists() {
-        return Ok(local);
+    if let Some(config_home) = xdg_config_home() {
+        let xdg_path = config_home.join("seahawk").join("seahawk.toml");
+        if xdg_path.exists() {
+            return Ok(xdg_path);
+        }
     }
     bail!(
         "no config found: pass a config path as an argument, set SEAHAWK_CONFIG, \
-         or place seahawk.toml in the working directory"
+         or place seahawk.toml at $XDG_CONFIG_HOME/seahawk/seahawk.toml \
+         (default ~/.config/seahawk/seahawk.toml)"
     )
 }
 
