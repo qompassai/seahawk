@@ -73,6 +73,40 @@ impl ToolClass {
     }
 }
 
+/// Whether a write-class tool's effects can be undone through
+/// the provider's own undo machinery (tackle fold design §1.3).
+/// The axis is orthogonal to `ToolClass`: class records *reach*,
+/// reversibility records whether the reach can be walked back.
+/// It is consulted only for `ToolClass::Write` entries of a
+/// compiled-in class table — reads have nothing to undo, and
+/// actuate/execute effects (input injection, filesystem writes,
+/// code loads) are irreversible by construction. Every existing
+/// entry of every existing table defaults to `Irreversible`;
+/// a future provider table (unitylive) opts specific write
+/// entries into `Reversible` explicitly, per entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reversibility {
+    /// The write can be undone through the provider's undo
+    /// machinery (e.g. an editor undo group).
+    Reversible,
+    /// The write cannot be undone (the default for every
+    /// existing table entry).
+    Irreversible,
+}
+
+impl Reversibility {
+    /// The default for entries that do not opt in: irreversible.
+    pub const DEFAULT: Self = Self::Irreversible;
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reversible => "reversible",
+            Self::Irreversible => "irreversible",
+        }
+    }
+}
+
 /// One GUI application registered by the operator in policy (S4).
 /// Registrations exist only as policy data: Seahawk exposes
 /// `gui.<name>.observe` and `gui.<name>.actuate` for each, and
@@ -198,39 +232,147 @@ pub fn property_writer_class(tool_name: &str) -> bool {
 /// Classification follows reach (DESIGN §1): reads observe or
 /// compute purely, writes mutate editor-domain state in memory,
 /// executes touch the filesystem. No blender tool is
-/// actuate-class: the data provider never injects input.
-pub const BLENDER_CLASSES: [(&str, ToolClass); 26] = [
-    ("blender.session_status", ToolClass::Read),
-    ("blender.scene_census", ToolClass::Read),
-    ("blender.gp_capture", ToolClass::Read),
-    ("blender.artifact_validate", ToolClass::Read),
-    ("blender.gp_replay", ToolClass::Write),
-    ("blender.paint_apply", ToolClass::Write),
-    ("blender.stroke_to_shell", ToolClass::Write),
-    ("blender.shells_along_flow", ToolClass::Write),
-    ("blender.image_export_png", ToolClass::Execute),
-    ("blender.proof_render", ToolClass::Execute),
-    ("blender.blend_save", ToolClass::Execute),
-    ("blender.scene_open", ToolClass::Execute),
+/// actuate-class: the data provider never injects input. The
+/// third field is the reversibility axis (tackle fold §1.3),
+/// consulted only for write-class entries: the Blender provider
+/// has no undo surface, so every entry carries the default,
+/// `Reversibility::Irreversible`.
+pub const BLENDER_CLASSES: [(&str, ToolClass, Reversibility); 26] = [
+    (
+        "blender.session_status",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.scene_census",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.gp_capture",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.artifact_validate",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.gp_replay",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.paint_apply",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.stroke_to_shell",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.shells_along_flow",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.image_export_png",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.proof_render",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.blend_save",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.scene_open",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
     // DESIGN-ANIM §2, ops 13–25: classification follows reach,
     // as in v1 — captures and validation observe or compute
     // purely, applies mutate editor-domain state in memory,
     // renders/sheets/bakes/exports touch the filesystem or run
     // the whole dependency graph. None is actuate-class.
-    ("blender.pose_capture", ToolClass::Read),
-    ("blender.pose_apply", ToolClass::Write),
-    ("blender.curve_capture", ToolClass::Read),
-    ("blender.curve_apply", ToolClass::Write),
-    ("blender.take_capture", ToolClass::Read),
-    ("blender.take_apply", ToolClass::Write),
-    ("blender.rig_apply", ToolClass::Write),
-    ("blender.take_validate", ToolClass::Read),
-    ("blender.gp_capture_range", ToolClass::Read),
-    ("blender.gp_replay_range", ToolClass::Write),
-    ("blender.take_render", ToolClass::Execute),
-    ("blender.contact_sheet", ToolClass::Execute),
-    ("blender.sim_bake", ToolClass::Execute),
-    ("blender.take_export", ToolClass::Execute),
+    (
+        "blender.pose_capture",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.pose_apply",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.curve_capture",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.curve_apply",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.take_capture",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.take_apply",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.rig_apply",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.take_validate",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.gp_capture_range",
+        ToolClass::Read,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.gp_replay_range",
+        ToolClass::Write,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.take_render",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.contact_sheet",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.sim_bake",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
+    (
+        "blender.take_export",
+        ToolClass::Execute,
+        Reversibility::Irreversible,
+    ),
 ];
 
 /// The compiled-in class of a `blender.*` tool, if the name is
@@ -239,14 +381,39 @@ pub const BLENDER_CLASSES: [(&str, ToolClass); 26] = [
 pub fn blender_class(tool_name: &str) -> Option<ToolClass> {
     BLENDER_CLASSES
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(tool_name))
-        .map(|(_, class)| *class)
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(tool_name))
+        .map(|(_, class, _)| *class)
+}
+
+/// The reversibility of a `blender.*` tool, consulted only for
+/// write-class entries: `Some` for a write tool (every blender
+/// write carries the default, `Irreversible` — the provider has
+/// no undo surface), `None` for read/execute tools and for
+/// unknown names, where the axis does not apply.
+pub fn blender_reversibility(tool_name: &str) -> Option<Reversibility> {
+    BLENDER_CLASSES
+        .iter()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(tool_name))
+        .and_then(|(_, class, reversibility)| {
+            (*class == ToolClass::Write).then_some(*reversibility)
+        })
+}
+
+/// The reversibility of a tool from the S0 default class table,
+/// under the same write-only consultation rule. No S0 entry
+/// carries an explicit reversibility, so every write entry
+/// resolves to the axis default, `Reversibility::Irreversible`.
+pub fn default_reversibility(tool_name: &str) -> Option<Reversibility> {
+    match default_class(tool_name) {
+        Some(ToolClass::Write) => Some(Reversibility::DEFAULT),
+        _ => None,
+    }
 }
 
 /// The canonical names of the twenty-five provider tools, in
 /// table order.
 pub fn blender_tool_names() -> Vec<&'static str> {
-    BLENDER_CLASSES.iter().map(|(name, _)| *name).collect()
+    BLENDER_CLASSES.iter().map(|(name, _, _)| *name).collect()
 }
 
 /// The Unity adapter's class table (generalization, 2026-11-24):
@@ -432,7 +599,12 @@ mod tests {
         // ops, nine read / nine write / eight execute, none
         // actuate.
         assert_eq!(BLENDER_CLASSES.len(), 26);
-        let count = |class: ToolClass| BLENDER_CLASSES.iter().filter(|(_, c)| *c == class).count();
+        let count = |class: ToolClass| {
+            BLENDER_CLASSES
+                .iter()
+                .filter(|(_, c, _)| *c == class)
+                .count()
+        };
         assert_eq!(count(ToolClass::Read), 9);
         assert_eq!(count(ToolClass::Write), 9);
         assert_eq!(count(ToolClass::Execute), 8);
@@ -468,6 +640,42 @@ mod tests {
         // The floor table must not swallow per-app GUI tools.
         assert_eq!(floor_class("gui.blender.actuate"), None);
         assert_eq!(floor_tool_names().len(), 3);
+    }
+
+    #[test]
+    fn reversibility_defaults_to_irreversible_for_existing_tables() {
+        // Every existing BLENDER_CLASSES entry carries the axis
+        // default, and the axis is consulted only for writes.
+        for (_, _, reversibility) in BLENDER_CLASSES {
+            assert_eq!(reversibility, Reversibility::Irreversible);
+        }
+        assert_eq!(Reversibility::DEFAULT, Reversibility::Irreversible);
+        assert_eq!(
+            blender_reversibility("blender.paint_apply"),
+            Some(Reversibility::Irreversible)
+        );
+        assert_eq!(
+            blender_reversibility("BLENDER.GP_REPLAY"),
+            Some(Reversibility::Irreversible)
+        );
+        // Non-write entries: the axis is not consulted.
+        assert_eq!(blender_reversibility("blender.scene_census"), None);
+        assert_eq!(blender_reversibility("blender.blend_save"), None);
+        assert_eq!(blender_reversibility("blender.nope"), None);
+        // The S0 table: writes resolve to the default, everything
+        // else is unconsulted (a known write, a known read, and
+        // an unclassified name).
+        assert_eq!(
+            default_reversibility("DataflowAgent.DataflowAgentToolset.AddNode"),
+            Some(Reversibility::Irreversible)
+        );
+        assert_eq!(
+            default_reversibility("EditorToolset.EditorAppToolset.GetSelectedActors"),
+            None
+        );
+        assert_eq!(default_reversibility("NoSuch.Toolset.Nope"), None);
+        assert_eq!(Reversibility::Reversible.as_str(), "reversible");
+        assert_eq!(Reversibility::Irreversible.as_str(), "irreversible");
     }
 
     #[test]

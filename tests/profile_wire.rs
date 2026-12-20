@@ -278,11 +278,15 @@ fn full_profile_serves_all_native_tools() {
 
 #[test]
 fn each_pack_serves_its_family_plus_core() {
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         ("acquire", &["seahawk_acquire"]),
         ("broker", &[]),
         ("feedback", &["code.feedback"]),
         ("gui", &[]),
+        // The unitylive pack's provider has not landed yet
+        // (tackle fold step 1): the word is valid and scopes,
+        // and the pack serves zero tools beyond core.
+        ("unitylive", &[]),
         ("vision", &["gui.act_verified", "gui.ground", "gui.observe"]),
     ];
     for (pack, extra) in cases {
@@ -413,8 +417,9 @@ fn assert_startup_refused(
         "stderr names the failure: {stderr}"
     );
     assert!(
-        stderr
-            .contains("core, full, acquire, blender, broker, feedback, godot, gui, unity, vision"),
+        stderr.contains(
+            "core, full, acquire, blender, broker, feedback, godot, gui, unity, unitylive, vision",
+        ),
         "stderr lists the valid packs: {stderr}"
     );
 }
