@@ -270,6 +270,9 @@ pub struct SeahawkServer {
     tooling: Arc<ToolingPool>,
     /// D-230 wiring: feedback episodes + catalog snapshot.
     feedback_state: Arc<Mutex<FeedbackState>>,
+    /// Stdio downstreams (`[[stdio]]`): worker-thread-owned
+    /// child MCP servers, brokered under the `stdio` pack.
+    stdio: Arc<crate::stddown::StdioRegistry>,
 }
 
 impl SeahawkServer {
@@ -330,6 +333,7 @@ impl SeahawkServer {
             adapters.push(adapter.clone() as Arc<dyn TargetAdapter>);
         }
         let targets = Arc::new(TargetRegistry::new(adapters));
+        let stdio = Arc::new(crate::stddown::StdioRegistry::from_config(&config));
         Self {
             config,
             downstream,
@@ -347,6 +351,7 @@ impl SeahawkServer {
             gui_targets: Arc::new(gui_targets),
             tooling,
             feedback_state: Arc::new(Mutex::new(FeedbackState::default())),
+            stdio,
         }
     }
 
@@ -1782,6 +1787,95 @@ impl SeahawkServer {
             .flatten()
     }
 
+    /// Snapshots of every stdio downstream that currently
+    /// answers, building surfaces on first use. Downstreams
+    /// that refuse (down / era-refused) are skipped here and
+    /// reported by the surface census.
+    async fn stdio_snapshots(&self) -> Vec<crate::stddown::StdioSnapshot> {
+        let registry = self.stdio.clone();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            registry
+                .iter()
+                .filter_map(|downstream| downstream.surface(&config).ok())
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The stdio section of the surface census: per-downstream
+    /// state, negotiated era, classified tools, and withheld
+    /// (unclassified) names — or the standing failure, named.
+    /// `None` when no `[[stdio]]` downstream is configured, so
+    /// the census payload is byte-identical for deployments
+    /// without the kind.
+    async fn stdio_census(&self, refresh: bool) -> Option<Value> {
+        if self.stdio.is_empty() {
+            return None;
+        }
+        let registry = self.stdio.clone();
+        let config = self.config.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            registry
+                .iter()
+                .map(|downstream| {
+                    let status = downstream.status();
+                    // A plain census read never spawns: with
+                    // refresh unset it reports the cached
+                    // surface when one exists and the standing
+                    // status otherwise. Only an explicit
+                    // refresh (or a serving list/call) builds.
+                    let built = if refresh {
+                        downstream.refresh(&config)
+                    } else {
+                        match downstream.peek() {
+                            Some(snapshot) => Ok(snapshot),
+                            None => {
+                                let mut entry = json!({
+                                    "id": status.id,
+                                    "state": status.state,
+                                    "era": status.era,
+                                    "restarts_used": status.restarts_used,
+                                    "tools": [],
+                                    "unclassified_withheld": [],
+                                });
+                                if let Some(failure) = status.failure {
+                                    entry["failure"] = json!(failure);
+                                }
+                                return entry;
+                            }
+                        }
+                    };
+                    match built {
+                        Ok(snapshot) => json!({
+                            "id": status.id,
+                            "state": status.state,
+                            "era": snapshot.era,
+                            "restarts_used": status.restarts_used,
+                            "tools": snapshot.surface.tools.iter().map(|t| {
+                                json!({"name": t.name, "class": t.class.as_str()})
+                            }).collect::<Vec<_>>(),
+                            "unclassified_withheld": snapshot.surface.unclassified_names,
+                        }),
+                        Err(error) => json!({
+                            "id": status.id,
+                            "state": status.state,
+                            "era": status.era,
+                            "restarts_used": status.restarts_used,
+                            "tools": [],
+                            "unclassified_withheld": [],
+                            "failure": error.to_string(),
+                        }),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        Some(Value::Array(entries))
+    }
+
     /// Assemble the dashboard payload at resource-read time:
     /// the broker status (the exact value `seahawk_status`
     /// returns as its structured content), a fresh downstream
@@ -1930,7 +2024,7 @@ impl SeahawkServer {
                     .iter()
                     .map(|t| json!({"name": t.name, "class": t.class.as_str()}))
                     .collect();
-                json_result(&json!({
+                let mut payload = json!({
                     "tools": tools,
                     "counts": {
                         "read": surface.count(ToolClass::Read),
@@ -1940,7 +2034,11 @@ impl SeahawkServer {
                     },
                     "skipped_toolsets": surface.skipped_toolsets,
                     "unclassified_withheld": surface.unclassified_names,
-                }))
+                });
+                if let Some(stdio) = self.stdio_census(refresh).await {
+                    payload["stdio"] = stdio;
+                }
+                json_result(&payload)
             }
             Ok(Err(error)) => typed_refusal(
                 codes::DOWNSTREAM_UNAVAILABLE,
@@ -2071,6 +2169,153 @@ impl SeahawkServer {
                         typed_refusal(
                             codes::DOWNSTREAM_UNAVAILABLE,
                             &format!("downstream call failed: {error}"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// One call to a stdio downstream tool. The gate is
+    /// decide(), exactly as for brokered (Epic) tools: the
+    /// record comes from the downstream's own discovered
+    /// surface, classified by operator policy only; unclassified
+    /// names refuse as unclassified; execute/actuate run the
+    /// two-key rule. Every outcome lands in the one op log.
+    fn stdio_call(
+        &self,
+        name: &str,
+        arguments: Value,
+        operator_token: Option<String>,
+    ) -> CallToolResult {
+        // The id is the single segment after the `stdio.`
+        // prefix (ids are identifier-safe, never dotted); the
+        // tool's own name may carry further dots and is matched
+        // against the discovered surface whole.
+        let lower = name.to_lowercase();
+        let id = lower
+            .strip_prefix("stdio.")
+            .and_then(|rest| rest.split('.').next())
+            .unwrap_or("");
+        let Some(handle) = self.stdio.get(id) else {
+            let Decision::Refuse { code, message } = policy::unknown_tool(name) else {
+                unreachable!()
+            };
+            self.oplog.record(
+                name,
+                None,
+                Some(&arguments),
+                &format!("refused:{code}"),
+                None,
+                None,
+            );
+            return typed_refusal(code, &message);
+        };
+        let snapshot = match handle.surface(&self.config) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let code = stdio_error_code(&error);
+                self.oplog.record(
+                    name,
+                    None,
+                    Some(&arguments),
+                    &format!("refused:{code}"),
+                    None,
+                    Some(&error.to_string()),
+                );
+                return typed_refusal(
+                    code,
+                    &format!("stdio downstream {id:?} is unavailable: {error}"),
+                );
+            }
+        };
+        let knowledge;
+        let record = snapshot.surface.find(name);
+        match record {
+            Some(record) => knowledge = ToolKnowledge::Classified(record),
+            None => {
+                if snapshot
+                    .surface
+                    .unclassified_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name))
+                {
+                    knowledge = ToolKnowledge::Unclassified;
+                } else {
+                    let Decision::Refuse { code, message } = policy::unknown_tool(name) else {
+                        unreachable!()
+                    };
+                    self.oplog.record(
+                        name,
+                        None,
+                        Some(&arguments),
+                        &format!("refused:{code}"),
+                        None,
+                        None,
+                    );
+                    return typed_refusal(code, &message);
+                }
+            }
+        }
+        let operator_ok = match (&operator_token, &self.config.operator_token_digest) {
+            (Some(token), Some(digest)) => token_matches(token, digest),
+            _ => false,
+        };
+        match policy::decide(&knowledge, &self.config, operator_ok, &arguments) {
+            Decision::Refuse { code, message } => {
+                let class = match &knowledge {
+                    ToolKnowledge::Classified(record) => Some(record.class.as_str()),
+                    ToolKnowledge::Unclassified => None,
+                };
+                self.oplog.record(
+                    name,
+                    class,
+                    Some(&arguments),
+                    &format!("refused:{code}"),
+                    None,
+                    None,
+                );
+                typed_refusal(code, &message)
+            }
+            Decision::Allow => {
+                let ToolKnowledge::Classified(record) = knowledge else {
+                    unreachable!("decide allows only classified tools")
+                };
+                let (short_name, class) = (record.short_name.clone(), record.class.as_str());
+                let started = Instant::now();
+                match handle.call_tool(&short_name, &arguments) {
+                    Ok(value) => {
+                        let downstream_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let is_error = value
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        self.oplog.record(
+                            name,
+                            Some(class),
+                            Some(&arguments),
+                            if is_error { "error" } else { "ok" },
+                            Some(downstream_ms),
+                            None,
+                        );
+                        convert_downstream_result(value)
+                    }
+                    Err(error) => {
+                        let downstream_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let code = stdio_error_code(&error);
+                        self.oplog.record(
+                            name,
+                            Some(class),
+                            Some(&arguments),
+                            &format!("refused:{code}"),
+                            Some(downstream_ms),
+                            Some(&error.to_string()),
+                        );
+                        typed_refusal(
+                            code,
+                            &format!("stdio downstream {id:?} call failed: {error}"),
                         )
                     }
                 }
@@ -4390,6 +4635,17 @@ enum GuiOutcome {
 /// Converts Epic's CallToolResult-shaped JSON into an rmcp result,
 /// preserving content blocks and structured content. Unparseable
 /// content degrades to a single text block rather than failing.
+/// The refusal code a stdio downstream failure carries: era
+/// refusals are their own code (the downstream is reachable but
+/// speaks an era Seahawk cannot translate); everything else is
+/// unavailability.
+fn stdio_error_code(error: &crate::stddown::StdioError) -> &'static str {
+    match error {
+        crate::stddown::StdioError::Era(_) => codes::STDIO_ERA_REFUSED,
+        crate::stddown::StdioError::Unavailable(_) => codes::STDIO_UNAVAILABLE,
+    }
+}
+
 fn convert_downstream_result(value: Value) -> CallToolResult {
     let blocks: Vec<ContentBlock> = value
         .get("content")
@@ -4815,7 +5071,13 @@ impl ServerHandler for SeahawkServer {
              and a generic-GUI floor for applications with no scripting API \
              (gui.floor_windows / gui.floor_screenshot read-class, \
              gui.floor_act actuate-class; the floor declares no execution and \
-             no state beyond what its window list and screenshots show)."
+             no state beyond what its window list and screenshots show). \
+             Stdio downstreams (operator-registered [[stdio]] servers) appear as \
+             stdio.<id>.<tool> under the stdio profile pack: discovered from each \
+             server's own tools/list, era-negotiated at the seam (legacy eras \
+             translated; an era Seahawk cannot translate is refused loudly), and \
+             classified only by operator policy — an unclassified stdio tool is \
+             withheld, never served."
                 .to_string(),
         );
         info
@@ -4862,6 +5124,22 @@ impl ServerHandler for SeahawkServer {
         }
         if let Some(surface) = self.surface_snapshot().await {
             tools.extend(surface.tools.iter().map(Self::brokered_tool));
+        }
+        // Stdio downstreams ([[stdio]]): tools discovered from
+        // each live downstream's own tools/list, classified by
+        // operator policy only. A downstream that is down or
+        // era-refused contributes no tools here; the surface
+        // census (seahawk_surface) reports it by name. The pack
+        // is trigger-scoped: a profile that does not serve it
+        // never spawns its downstreams.
+        if self
+            .config
+            .tool_profile
+            .serves_pack(crate::profile::Pack::Stdio)
+        {
+            for snapshot in self.stdio_snapshots().await {
+                tools.extend(snapshot.surface.tools.iter().map(Self::brokered_tool));
+            }
         }
         // D-934: the launch profile scopes the served surface.
         // `full` retains everything, so its list is the
@@ -5026,6 +5304,25 @@ impl ServerHandler for SeahawkServer {
                 .await?
                 .into());
         }
+        // Stdio downstreams: Seahawk's own namespace, dispatched
+        // to the supervisor — never to the UE downstream. Unknown
+        // ids and unknown tools refuse inside the handler.
+        if name.to_lowercase().starts_with("stdio.") {
+            let operator_token = context
+                .meta
+                .0
+                .get(META_OPERATOR_TOKEN)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let this = self.clone();
+            let name = name.to_string();
+            return Ok(tokio::task::spawn_blocking(move || {
+                this.stdio_call(&name, arguments, operator_token)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("stdio task failed: {e}"), None))?
+            .into());
+        }
         // The `gui.` prefix is Seahawk's own namespace: a name in
         // it that policy did not register is unknown, full stop —
         // it is never forwarded downstream (where it would blur
@@ -5155,6 +5452,14 @@ mod tests {
             brokered.name.to_string(),
             ToolProfile::pack_of(&brokered.name),
         ));
+        // Stdio tools are dynamic (per-[[stdio]] discovery), so
+        // the census pins one sample served name, as it does for
+        // the brokered surface.
+        let stdio_sample = SeahawkServer::brokered_tool(&sample_record("stdio.fixture.echo"));
+        census.push((
+            stdio_sample.name.to_string(),
+            ToolProfile::pack_of(&stdio_sample.name),
+        ));
 
         let expected: Vec<(&str, Option<Pack>)> = vec![
             ("seahawk_status", None),
@@ -5208,6 +5513,7 @@ mod tests {
                 "EditorToolset.EditorAppToolset.GetSelectedActors",
                 Some(Pack::Broker),
             ),
+            ("stdio.fixture.echo", Some(Pack::Stdio)),
         ];
         assert_eq!(census.len(), expected.len());
         for (name, pack) in &census {

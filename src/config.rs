@@ -80,6 +80,8 @@ struct RawConfig {
     #[serde(default)]
     tooling: Vec<RawTooling>,
     #[serde(default)]
+    stdio: Vec<RawStdio>,
+    #[serde(default)]
     feedback: RawFeedback,
     #[serde(default)]
     acquisition: RawAcquisition,
@@ -458,6 +460,68 @@ pub struct ToolingEntry {
     pub diagnostics_servers: HashMap<String, String>,
 }
 
+/// One `[[stdio]]` downstream entry (raw): an MCP server
+/// Seahawk spawns and supervises as a child process and brokers
+/// as the `stdio` profile pack. Registration exists only here,
+/// in operator-edited policy — there is no agent-callable
+/// registration, exactly as for GUI apps and tooling servers.
+#[derive(Debug, Deserialize)]
+struct RawStdio {
+    id: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default = "default_stdio_timeout")]
+    timeout_secs: u64,
+    #[serde(default = "default_stdio_max_restarts")]
+    max_restarts: u32,
+    /// Era pin: one of the eras `era::KNOWN_ERAS` names. Absent
+    /// means negotiate (modern first, walking down on refusal).
+    #[serde(default)]
+    era: Option<String>,
+}
+
+fn default_stdio_timeout() -> u64 {
+    DEFAULT_STDIO_TIMEOUT_SECS
+}
+
+fn default_stdio_max_restarts() -> u32 {
+    DEFAULT_STDIO_MAX_RESTARTS
+}
+
+/// Validated `[[stdio]]` entry.
+#[derive(Clone, Debug)]
+pub struct StdioConfig {
+    /// Registration id, identifier-safe (the `valid_gui_app_name`
+    /// rule): served tools are `stdio.<id>.<tool>`.
+    pub id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Environment for the child, sorted by key for determinism.
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    /// Bound for one downstream round trip, in seconds.
+    pub timeout_secs: u64,
+    /// Respawn bound per downstream: every spawn past the first
+    /// charges this budget; past it the downstream is declared
+    /// down until Seahawk restarts.
+    pub max_restarts: u32,
+    /// Era pin, when the operator pinned one.
+    pub era_pin: Option<String>,
+}
+
+/// Bounds for `[[stdio]]` registrations.
+pub const MAX_STDIO_DOWNSTREAMS: usize = 16;
+pub const MAX_STDIO_ARGS: usize = 64;
+pub const MAX_STDIO_ENV_VARS: usize = 64;
+pub const MAX_STDIO_RESTARTS: u32 = 16;
+pub const DEFAULT_STDIO_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_STDIO_MAX_RESTARTS: u32 = 3;
+
 /// Validated `[feedback]` configuration.
 #[derive(Clone, Debug)]
 pub struct FeedbackConfig {
@@ -633,6 +697,9 @@ pub struct Config {
     pub vision: VisionConfig,
     /// D-230 wiring: configured tooling servers (client side).
     pub tooling: Vec<ToolingEntry>,
+    /// Stdio downstream registrations (`[[stdio]]`), in policy
+    /// order. Brokered as the `stdio` profile pack.
+    pub stdio: Vec<StdioConfig>,
     /// D-230 wiring: `code.feedback` bounds + project roots.
     pub feedback: FeedbackConfig,
     /// Acquisition-lane configuration (D-246).
@@ -773,6 +840,7 @@ impl Config {
         let gui_apps = parse_gui_apps(&raw.gui)?;
         let vision = parse_vision(&raw.vision)?;
         let tooling = parse_tooling(&raw.tooling)?;
+        let stdio = parse_stdio(&raw.stdio)?;
         let feedback = parse_feedback(&raw.feedback)?;
         let acquisition = AcquisitionConfig {
             enabled: raw.acquisition.enabled,
@@ -832,6 +900,7 @@ impl Config {
             gui_apps,
             vision,
             tooling,
+            stdio,
             feedback,
             acquisition,
             blender,
@@ -900,6 +969,17 @@ impl Config {
             .copied()
             .filter(|override_class| override_class.rank() > table.rank());
         Some(raised.unwrap_or(table))
+    }
+
+    /// The class of a `stdio.<id>.<tool>` tool. An arbitrary
+    /// stdio downstream has no compiled-in class table — the
+    /// estate does not census other people's servers — so the
+    /// operator's `class_overrides`, keyed by the full served
+    /// name, are the ONLY classification source. No override
+    /// means unclassified: withheld from the served surface and
+    /// refused at call time, the standing discipline.
+    pub fn stdio_class_of(&self, tool_name: &str) -> Option<ToolClass> {
+        self.class_overrides.get(&tool_name.to_lowercase()).copied()
     }
 
     pub fn execute_is_enabled(&self, tool_name: &str) -> bool {
@@ -1297,6 +1377,93 @@ fn parse_feedback(raw: &RawFeedback) -> anyhow::Result<FeedbackConfig> {
     Ok(feedback)
 }
 
+/// Validates the `[[stdio]]` registrations. Fail-closed, like
+/// every provider section: a mis-authored entry refuses the
+/// whole config at load rather than silently narrowing or
+/// widening the brokered surface at runtime.
+fn parse_stdio(raw: &[RawStdio]) -> anyhow::Result<Vec<StdioConfig>> {
+    if raw.len() > MAX_STDIO_DOWNSTREAMS {
+        bail!(
+            "config: [[stdio]] registers {} downstreams; the bound is              {MAX_STDIO_DOWNSTREAMS}",
+            raw.len()
+        );
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries = Vec::new();
+    for raw_entry in raw {
+        if !valid_gui_app_name(&raw_entry.id) {
+            bail!(
+                "config: [[stdio]] id {:?} is not identifier-safe (lowercase                  ASCII letters/digits/`-`/`_`, starting with a letter,                  <= {MAX_GUI_APP_NAME_CHARS} chars); served tool names are                  built from it",
+                raw_entry.id
+            );
+        }
+        if !seen.insert(raw_entry.id.clone()) {
+            bail!(
+                "config: [[stdio]] id {:?} is registered twice",
+                raw_entry.id
+            );
+        }
+        if raw_entry.command.is_empty() {
+            bail!(
+                "config: [[stdio]] {:?}: command must be non-empty",
+                raw_entry.id
+            );
+        }
+        if raw_entry.args.len() > MAX_STDIO_ARGS {
+            bail!(
+                "config: [[stdio]] {:?} carries {} args; the bound is                  {MAX_STDIO_ARGS}",
+                raw_entry.id,
+                raw_entry.args.len()
+            );
+        }
+        if raw_entry.env.len() > MAX_STDIO_ENV_VARS {
+            bail!(
+                "config: [[stdio]] {:?} carries {} env vars; the bound is                  {MAX_STDIO_ENV_VARS}",
+                raw_entry.id,
+                raw_entry.env.len()
+            );
+        }
+        if raw_entry.timeout_secs == 0 || raw_entry.timeout_secs > MAX_DOWNSTREAM_TIMEOUT_SECS {
+            bail!(
+                "config: [[stdio]] {:?}: timeout_secs must be within                  1..={MAX_DOWNSTREAM_TIMEOUT_SECS}",
+                raw_entry.id
+            );
+        }
+        if raw_entry.max_restarts > MAX_STDIO_RESTARTS {
+            bail!(
+                "config: [[stdio]] {:?}: max_restarts must be within                  0..={MAX_STDIO_RESTARTS}",
+                raw_entry.id
+            );
+        }
+        if let Some(era) = &raw_entry.era
+            && !crate::era::is_known_era(era)
+        {
+            bail!(
+                "config: [[stdio]] {:?}: era {era:?} is not an era Seahawk                  can translate (known: {})",
+                raw_entry.id,
+                crate::era::KNOWN_ERAS.join(", ")
+            );
+        }
+        let mut env: Vec<(String, String)> = raw_entry
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        env.sort();
+        entries.push(StdioConfig {
+            id: raw_entry.id.clone(),
+            command: raw_entry.command.clone(),
+            args: raw_entry.args.clone(),
+            env,
+            cwd: raw_entry.cwd.as_deref().map(PathBuf::from),
+            timeout_secs: raw_entry.timeout_secs,
+            max_restarts: raw_entry.max_restarts,
+            era_pin: raw_entry.era.clone(),
+        });
+    }
+    Ok(entries)
+}
+
 fn parse_gui_apps(raw: &RawGui) -> anyhow::Result<Vec<GuiApp>> {
     if raw.apps.len() > MAX_GUI_APPS {
         bail!(
@@ -1402,6 +1569,70 @@ mod tests {
     use super::*;
 
     const MINIMAL: &str = "[server]\nagent_token = \"agent-secret\"\n";
+
+    #[test]
+    fn stdio_entries_parse_with_defaults() {
+        let text = "[server]\nagent_token = \"x\"\n\
+                    [[stdio]]\n\
+                    id = \"theodolite\"\n\
+                    command = \"/opt/theodolite/bin/theodolite\"\n\
+                    args = [\"--config\", \"bridge.toml\"]\n\
+                    env = { MODE = \"serve\" }\n";
+        let cfg = Config::parse(text).expect("stdio entry parses");
+        assert_eq!(cfg.stdio.len(), 1);
+        let entry = &cfg.stdio[0];
+        assert_eq!(entry.id, "theodolite");
+        assert_eq!(entry.timeout_secs, DEFAULT_STDIO_TIMEOUT_SECS);
+        assert_eq!(entry.max_restarts, DEFAULT_STDIO_MAX_RESTARTS);
+        assert_eq!(entry.era_pin, None);
+        assert_eq!(entry.env, vec![("MODE".to_string(), "serve".to_string())]);
+        // No [[stdio]] at all: no downstreams, the standing case.
+        let cfg = Config::parse(MINIMAL).expect("minimal config");
+        assert!(cfg.stdio.is_empty());
+    }
+
+    #[test]
+    fn stdio_entries_refuse_misregistration() {
+        let base = |body: &str| format!("[server]\nagent_token = \"x\"\n{body}");
+        // Duplicate id.
+        let dup = base(
+            "[[stdio]]\nid = \"a\"\ncommand = \"x\"\n[[stdio]]\nid = \"a\"\ncommand = \"y\"\n",
+        );
+        assert!(Config::parse(&dup).is_err(), "duplicate id refused");
+        // Identifier-unsafe id (served names are built from it).
+        let bad_id = base("[[stdio]]\nid = \"Bad Id\"\ncommand = \"x\"\n");
+        assert!(Config::parse(&bad_id).is_err(), "unsafe id refused");
+        // Empty command.
+        let no_cmd = base("[[stdio]]\nid = \"a\"\ncommand = \"\"\n");
+        assert!(Config::parse(&no_cmd).is_err(), "empty command refused");
+        // Unknown era pin.
+        let bad_era = base("[[stdio]]\nid = \"a\"\ncommand = \"x\"\nera = \"1999-01-01\"\n");
+        assert!(Config::parse(&bad_era).is_err(), "unknown era pin refused");
+        // Restart bound.
+        let bad_restarts = base("[[stdio]]\nid = \"a\"\ncommand = \"x\"\nmax_restarts = 99\n");
+        assert!(
+            Config::parse(&bad_restarts).is_err(),
+            "restart bound refused"
+        );
+        // A known era pin is accepted verbatim.
+        let pinned = base("[[stdio]]\nid = \"a\"\ncommand = \"x\"\nera = \"2025-03-26\"\n");
+        let cfg = Config::parse(&pinned).expect("known pin parses");
+        assert_eq!(cfg.stdio[0].era_pin.as_deref(), Some("2025-03-26"));
+    }
+
+    #[test]
+    fn stdio_class_comes_only_from_operator_overrides() {
+        let text = "[server]\nagent_token = \"x\"\n\
+                    [policy]\n\
+                    class_overrides = { \"stdio.fx.echo\" = \"read\" }\n";
+        let cfg = Config::parse(text).expect("config parses");
+        assert_eq!(cfg.stdio_class_of("stdio.fx.echo"), Some(ToolClass::Read));
+        // Case-insensitive, like every class lookup.
+        assert_eq!(cfg.stdio_class_of("STDIO.FX.ECHO"), Some(ToolClass::Read));
+        // No override: unclassified, even for names the S0 table
+        // would know — a stdio downstream is not the Epic surface.
+        assert_eq!(cfg.stdio_class_of("stdio.fx.other"), None);
+    }
 
     #[test]
     fn minimal_config_parses_with_defaults() {

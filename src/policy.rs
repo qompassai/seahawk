@@ -69,6 +69,15 @@ pub mod codes {
     pub const FEEDBACK_STALE: &str = "seahawk_feedback_stale";
     pub const UNAUTHORIZED: &str = "seahawk_unauthorized";
     pub const DOWNSTREAM_UNAVAILABLE: &str = "seahawk_downstream_unavailable";
+    /// Stdio downstreams: the named downstream is down — spawn
+    /// failure, dead child, broken pipe, timeout, or an
+    /// exhausted restart budget.
+    pub const STDIO_UNAVAILABLE: &str = "seahawk_stdio_unavailable";
+    /// Stdio downstreams: era negotiation failed — the
+    /// downstream would not settle on an era Seahawk can
+    /// translate. Refused loudly per-downstream; the session is
+    /// never silently downgraded.
+    pub const STDIO_ERA_REFUSED: &str = "seahawk_stdio_era_refused";
     pub const BAD_ARGUMENTS: &str = "seahawk_bad_arguments";
     /// Blender provider: the downstream addon is not configured
     /// or cannot be reached / cannot establish a session.

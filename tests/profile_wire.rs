@@ -418,7 +418,7 @@ fn assert_startup_refused(
     );
     assert!(
         stderr.contains(
-            "core, full, acquire, blender, broker, feedback, godot, gui, unity, unitylive, vision",
+            "core, full, acquire, blender, broker, feedback, godot, gui, stdio, unity, unitylive, vision",
         ),
         "stderr lists the valid packs: {stderr}"
     );

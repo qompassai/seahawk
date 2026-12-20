@@ -36,7 +36,7 @@ use std::fmt;
 /// them: the two whole-surface words, then the packs in
 /// alphabetical order.
 pub const VALID_WORDS: &str =
-    "core, full, acquire, blender, broker, feedback, godot, gui, unity, unitylive, vision";
+    "core, full, acquire, blender, broker, feedback, godot, gui, stdio, unity, unitylive, vision";
 
 /// Broker-core tool names: the standing operator surface. These
 /// belong to no pack and are served under every profile,
@@ -92,6 +92,13 @@ pub enum Pack {
     /// yet, so the pack serves zero tools until the provider
     /// lands (fold step 3).
     UnityLive,
+    /// Tools brokered from operator-registered stdio downstream
+    /// MCP servers (`stdio.<id>.*`, the `[[stdio]]` config
+    /// entries). Each downstream's tools are discovered at
+    /// session start and classified only by operator
+    /// `class_overrides` — there is no compiled-in table for
+    /// other people's servers.
+    Stdio,
     /// The S5 broker-level vision tools (`gui.observe`,
     /// `gui.ground`, `gui.act_verified`).
     Vision,
@@ -100,13 +107,14 @@ pub enum Pack {
 impl Pack {
     /// Every pack, alphabetical by name — the canonical order
     /// for listings and for `ToolProfile::spec_string`.
-    pub const ALL: [Pack; 9] = [
+    pub const ALL: [Pack; 10] = [
         Pack::Acquire,
         Pack::Blender,
         Pack::Broker,
         Pack::Feedback,
         Pack::Godot,
         Pack::Gui,
+        Pack::Stdio,
         Pack::Unity,
         Pack::UnityLive,
         Pack::Vision,
@@ -123,6 +131,7 @@ impl Pack {
             Pack::Gui => "gui",
             Pack::Unity => "unity",
             Pack::UnityLive => "unitylive",
+            Pack::Stdio => "stdio",
             Pack::Vision => "vision",
         }
     }
@@ -266,6 +275,9 @@ impl ToolProfile {
         if tool_name.len() >= 10 && tool_name[..10].eq_ignore_ascii_case("unitylive.") {
             return Some(Pack::UnityLive);
         }
+        if tool_name.len() >= 6 && tool_name[..6].eq_ignore_ascii_case("stdio.") {
+            return Some(Pack::Stdio);
+        }
         if tool_name.len() >= 6 && tool_name[..6].eq_ignore_ascii_case("unity.") {
             return Some(Pack::Unity);
         }
@@ -380,6 +392,7 @@ mod tests {
             "gui.blender.observe",
             "gui.blender.actuate",
             "unitylive.console",
+            "stdio.fixture.echo",
             "EditorToolset.EditorAppToolset.GetSelectedActors",
         ] {
             assert!(!core.serves_tool(name), "{name}");
@@ -404,7 +417,7 @@ mod tests {
 
     #[test]
     fn each_pack_serves_exactly_its_family_plus_core() {
-        let cases: [(&str, &str, &str); 9] = [
+        let cases: [(&str, &str, &str); 10] = [
             ("acquire", ACQUIRE_TOOL, FEEDBACK_TOOL),
             ("blender", "blender.paint_apply", "gui.observe"),
             ("broker", "EditorToolset.X.Y", ACQUIRE_TOOL),
@@ -413,6 +426,7 @@ mod tests {
             ("gui", "gui.blender.actuate", "gui.observe"),
             ("unity", "unity.run_method", "godot.status"),
             ("unitylive", "unitylive.console", "gui.observe"),
+            ("stdio", "stdio.fixture.echo", "gui.observe"),
             ("vision", "gui.act_verified", "gui.blender.actuate"),
         ];
         for (spec, served, withheld) in cases {

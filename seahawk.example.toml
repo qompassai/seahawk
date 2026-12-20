@@ -162,6 +162,25 @@ quarantine_dir = "seahawk-quarantine"
 # export_roots = []    # image_export_png may write under these
 # render_roots = []    # proof_render may write under these
 
+# Stdio downstreams: MCP servers Seahawk spawns and supervises
+# as child processes and brokers under the `stdio` profile pack
+# (tools served as stdio.<id>.<tool>). Registration exists ONLY
+# here, in operator-edited policy. The downstream's era is
+# negotiated at spawn (modern first, walking down the known
+# eras on refusal; `era` pins one era); a downstream that
+# settles on an era Seahawk cannot translate is refused loudly
+# and serves no tools. Classification is by [policy]
+# class_overrides keyed by the full served name ONLY - no
+# override means unclassified: withheld, never served.
+# [[stdio]]
+# id = "theodolite"          # identifier-safe; tool names build from it
+# command = "/opt/theodolite/bin/theodolite"
+# args = ["--config", "/home/phaedrus/.config/theodolite/bridge.toml"]
+# env = {}
+# timeout_secs = 120
+# max_restarts = 3
+# era = "2025-03-26"         # optional pin; omit to negotiate
+
 [oplog]
 # Append-only JSONL op log (created if absent).
 path = "seahawk-oplog.jsonl"
