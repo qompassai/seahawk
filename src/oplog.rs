@@ -84,6 +84,23 @@ pub struct OpEntry {
     /// and formatted text are never logged (SPEC §3.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// Unitylive session evidence (tackle fold §3.3): the editor
+    /// session generation this call ran against. A domain reload
+    /// reconnects the editor and bumps the generation mid-run,
+    /// so entries from two editor generations interleave in one
+    /// log; this field is what tells them apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_generation: Option<u64>,
+    /// Unitylive undo evidence (tackle fold §3.3): the editor
+    /// undo-group id for a batch call, and for undo/redo targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_group: Option<String>,
+    /// Unitylive idempotency evidence (tackle fold §3.3): SHA-256
+    /// of the call's idempotency key. The key itself is a
+    /// client-chosen string and is never logged raw — matching
+    /// the args rule, hashes prove *what*, never carry content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idem_sha256: Option<String>,
 }
 
 /// The S4 evidence fields of an op-log entry. All optional; the
@@ -103,6 +120,12 @@ pub struct LogExtra {
     pub ground_confidence: Option<f64>,
     pub verify: Option<String>,
     pub feedback: Option<String>,
+    /// Unitylive evidence fields (session generation, undo
+    /// group, idempotency-key digest) — same extension pattern
+    /// as the S4/S5 fields.
+    pub session_generation: Option<u64>,
+    pub undo_group: Option<String>,
+    pub idem_sha256: Option<String>,
 }
 
 pub struct OpLog {
@@ -199,6 +222,9 @@ impl OpLog {
             ground_confidence: extra.ground_confidence,
             verify: extra.verify,
             feedback: extra.feedback,
+            session_generation: extra.session_generation,
+            undo_group: extra.undo_group,
+            idem_sha256: extra.idem_sha256,
         };
         let line = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
         let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
@@ -352,6 +378,40 @@ mod tests {
         let second = text.lines().nth(1).expect("second line");
         assert!(!second.contains("pre_sha256"), "{second}");
         assert_eq!(bytes_digest(b"abc").len(), 64);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn record_with_writes_unitylive_evidence_fields() {
+        let dir = tempfile_dir();
+        let path = dir.join("op.jsonl");
+        let log = OpLog::open(&path).expect("open");
+        log.record_with(
+            "unitylive.batch_execute",
+            Some("write"),
+            Some(&json!({"ops": []})),
+            "ok",
+            Some(3),
+            None,
+            LogExtra {
+                session_generation: Some(2),
+                undo_group: Some("group-7".to_string()),
+                idem_sha256: Some("c".repeat(64)),
+                ..Default::default()
+            },
+        );
+        log.record("A.B.C", Some("read"), None, "ok", None, None);
+        let recent = log.read_recent(10);
+        assert_eq!(recent[0]["session_generation"], 2);
+        assert_eq!(recent[0]["undo_group"], "group-7");
+        assert_eq!(recent[0]["idem_sha256"], "c".repeat(64));
+        // Plain entries omit the unitylive fields entirely
+        // (serde skip), so existing serialisation is unchanged.
+        let text = std::fs::read_to_string(&path).expect("read log");
+        let second = text.lines().nth(1).expect("second line");
+        for field in ["session_generation", "undo_group", "idem_sha256"] {
+            assert!(!second.contains(field), "{field} in {second}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

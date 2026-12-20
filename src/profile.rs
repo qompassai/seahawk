@@ -35,7 +35,8 @@ use std::fmt;
 /// The valid profile words, in the order error messages list
 /// them: the two whole-surface words, then the packs in
 /// alphabetical order.
-pub const VALID_WORDS: &str = "core, full, acquire, blender, broker, feedback, gui, vision";
+pub const VALID_WORDS: &str =
+    "core, full, acquire, blender, broker, feedback, gui, unitylive, vision";
 
 /// Broker-core tool names: the standing operator surface. These
 /// belong to no pack and are served under every profile,
@@ -75,6 +76,12 @@ pub enum Pack {
     /// Per-app GUI tools from operator policy registrations
     /// (`gui.<app>.observe`, `gui.<app>.actuate`).
     Gui,
+    /// The live-editor Unity tools (`unitylive.*`, the tackle
+    /// fold's inbound live-bridge provider). Step 1 of the fold
+    /// lands the profile word only: no provider is compiled in
+    /// yet, so the pack serves zero tools until the provider
+    /// lands (fold step 3).
+    UnityLive,
     /// The S5 broker-level vision tools (`gui.observe`,
     /// `gui.ground`, `gui.act_verified`).
     Vision,
@@ -83,12 +90,13 @@ pub enum Pack {
 impl Pack {
     /// Every pack, alphabetical by name — the canonical order
     /// for listings and for `ToolProfile::spec_string`.
-    pub const ALL: [Pack; 6] = [
+    pub const ALL: [Pack; 7] = [
         Pack::Acquire,
         Pack::Blender,
         Pack::Broker,
         Pack::Feedback,
         Pack::Gui,
+        Pack::UnityLive,
         Pack::Vision,
     ];
 
@@ -100,6 +108,7 @@ impl Pack {
             Pack::Broker => "broker",
             Pack::Feedback => "feedback",
             Pack::Gui => "gui",
+            Pack::UnityLive => "unitylive",
             Pack::Vision => "vision",
         }
     }
@@ -240,6 +249,9 @@ impl ToolProfile {
         if tool_name.len() >= 8 && tool_name[..8].eq_ignore_ascii_case("blender.") {
             return Some(Pack::Blender);
         }
+        if tool_name.len() >= 10 && tool_name[..10].eq_ignore_ascii_case("unitylive.") {
+            return Some(Pack::UnityLive);
+        }
         if VISION_TOOLS
             .iter()
             .any(|name| name.eq_ignore_ascii_case(tool_name))
@@ -309,7 +321,7 @@ mod tests {
         let combo = ToolProfile::parse("vision,acquire").expect("combo");
         assert_eq!(combo.spec_string(), "acquire,vision");
         // Round-trip: parse(spec_string(p)) == p for every shape.
-        for spec in ["core", "full", "broker", "acquire,gui,vision"] {
+        for spec in ["core", "full", "broker", "unitylive", "acquire,gui,vision"] {
             let profile = ToolProfile::parse(spec).expect(spec);
             assert_eq!(
                 ToolProfile::parse(&profile.spec_string()),
@@ -347,6 +359,7 @@ mod tests {
             "gui.act_verified",
             "gui.blender.observe",
             "gui.blender.actuate",
+            "unitylive.console",
             "EditorToolset.EditorAppToolset.GetSelectedActors",
         ] {
             assert!(!core.serves_tool(name), "{name}");
@@ -371,12 +384,13 @@ mod tests {
 
     #[test]
     fn each_pack_serves_exactly_its_family_plus_core() {
-        let cases: [(&str, &str, &str); 6] = [
+        let cases: [(&str, &str, &str); 7] = [
             ("acquire", ACQUIRE_TOOL, FEEDBACK_TOOL),
             ("blender", "blender.paint_apply", "gui.observe"),
             ("broker", "EditorToolset.X.Y", ACQUIRE_TOOL),
             ("feedback", FEEDBACK_TOOL, "gui.observe"),
             ("gui", "gui.blender.actuate", "gui.observe"),
+            ("unitylive", "unitylive.console", "gui.observe"),
             ("vision", "gui.act_verified", "gui.blender.actuate"),
         ];
         for (spec, served, withheld) in cases {
