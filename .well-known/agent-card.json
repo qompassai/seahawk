@@ -1,1 +1,136 @@
-{"capabilities": {"extensions": [{"description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.", "params": {"implementation": "rmcp", "interface": "mcp", "invocation": {"args": ["--profile", "full", "/home/phaedrus/.config/seahawk/seahawk.toml"], "command": "/opt/seahawk/bin/seahawk", "protocolEra": "2026-07-28", "transport": "stdio"}, "registryName": "ai.qompass/seahawk"}, "required": false, "uri": "https://qompass.ai/extensions/mcp-interface/v1"}], "pushNotifications": false, "streaming": false}, "defaultInputModes": ["application/json"], "defaultOutputModes": ["application/json"], "description": "Broker for Unreal Engine's built-in MCP server: token auth, execute default-deny, op log. Lab-only. Agents never touch Epic's unauthenticated editor MCP server directly: seahawk authenticates every call, curates downstream tools by class, forwards one settle at a time against the stateful editor session, and logs refusals. This card is a discovery record and capability manifest for catalogues, registries, and client-config generators; Seahawk does not expose an A2A endpoint.", "documentationUrl": "https://github.com/qompassai/seahawk", "name": "Seahawk", "provider": {"organization": "Qompass AI", "url": "https://qompass.ai"}, "skills": [{"description": "Brokerage status, the downstream surface, and the append-only op log; every tools/call must carry the agent token, which the guard verifies and strips from the frame before forwarding (seahawk_status, seahawk_surface, seahawk_oplog).", "id": "broker-guard", "name": "Broker guard and status", "tags": ["mcp", "unreal", "broker"]}, {"description": "List and describe the curated toolsets of Unreal Engine's built-in MCP server; every downstream tool is classified before it can be reached (list_toolsets, describe_toolset).", "id": "toolset-curation", "name": "Toolset curation", "tags": ["mcp", "unreal", "curation"]}, {"description": "Observe-class reads against the live Unreal editor through the broker, never raw access to Epic's unauthenticated server (seahawk_fetch).", "id": "editor-observation", "name": "Editor observation", "tags": ["mcp", "unreal", "observe"]}, {"description": "Ground and act on the editor GUI through the broker (observe, ground, act_verified); execute-class actions are default-deny (seahawk_gui).", "id": "gui-brokerage", "name": "GUI brokerage", "tags": ["mcp", "unreal", "gui"]}, {"description": "Acquire media assets into the estate under manifest, hash, and licence-evidence checks, with typed refusals for uncleared or mislabelled material (seahawk_acquire).", "id": "asset-acquisition", "name": "Asset acquisition", "tags": ["mcp", "assets", "acquisition"]}], "supportedInterfaces": [{"protocolBinding": "https://qompass.ai/extensions/mcp-interface/v1", "protocolVersion": "1.0", "url": "/opt/seahawk/bin/seahawk"}], "version": "0.3.1"}
+{
+  "capabilities": {
+    "extensions": [
+      {
+        "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
+        "params": {
+          "generatedFrom": {
+            "date": "2026-12-21",
+            "generator": "gunsmith 0.15.0",
+            "sourceCommit": "84d9646"
+          },
+          "implementation": "rmcp",
+          "interface": "mcp",
+          "invocation": {
+            "args": [
+              "--profile",
+              "full",
+              "/home/phaedrus/.config/seahawk/seahawk.toml"
+            ],
+            "command": "/opt/seahawk/bin/seahawk",
+            "protocolEra": "2026-07-28",
+            "transport": "stdio"
+          },
+          "registryName": "ai.qompass/seahawk",
+          "tools": [
+            "blender.artifact_validate",
+            "blender.blend_save",
+            "blender.contact_sheet",
+            "blender.curve_apply",
+            "blender.curve_capture",
+            "blender.gp_capture",
+            "blender.gp_capture_range",
+            "blender.gp_replay",
+            "blender.gp_replay_range",
+            "blender.image_export_png",
+            "blender.paint_apply",
+            "blender.pose_apply",
+            "blender.pose_capture",
+            "blender.proof_render",
+            "blender.rig_apply",
+            "blender.scene_census",
+            "blender.scene_open",
+            "blender.session_status",
+            "blender.shells_along_flow",
+            "blender.sim_bake",
+            "blender.stroke_to_shell",
+            "blender.take_apply",
+            "blender.take_capture",
+            "blender.take_export",
+            "blender.take_render",
+            "blender.take_validate",
+            "code.feedback",
+            "godot.inspect",
+            "godot.run_script",
+            "godot.status",
+            "gui.act_verified",
+            "gui.ground",
+            "gui.observe",
+            "seahawk_acquire",
+            "seahawk_oplog",
+            "seahawk_status",
+            "seahawk_surface",
+            "stdio.blender.api_docs_search",
+            "stdio.blender.blend_file_summary",
+            "stdio.blender.blend_open",
+            "stdio.blender.blend_save",
+            "stdio.blender.bridge_status",
+            "stdio.blender.collection_summary",
+            "stdio.blender.execute_code",
+            "stdio.blender.list_objects",
+            "stdio.blender.lock_acquire",
+            "stdio.blender.lock_release",
+            "stdio.blender.lock_status",
+            "stdio.blender.object_summary",
+            "stdio.blender.render_thumbnail",
+            "stdio.blender.render_viewport",
+            "stdio.blender.scene_spec_apply",
+            "stdio.blender.scene_spec_export",
+            "stdio.blender.session_close",
+            "stdio.blender.session_open",
+            "stdio.blender.viewport_navigate",
+            "stdio.blender.viewport_screenshot",
+            "target.list",
+            "unity.inspect",
+            "unity.projects",
+            "unity.run_method",
+            "unity.status"
+          ]
+        },
+        "required": false,
+        "uri": "https://qompass.ai/extensions/mcp-interface/v1"
+      }
+    ],
+    "pushNotifications": false,
+    "streaming": false
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "description": "Broker for Unreal Engine's built-in MCP server: token auth, execute default-deny, op log. Lab-only. Agents never touch Epic's unauthenticated editor MCP server directly: seahawk authenticates every call, curates downstream tools by class, forwards one settle at a time against the stateful editor session, and logs refusals. This card is a discovery record and capability manifest for catalogues, registries, and client-config generators; Seahawk does not expose an A2A endpoint.",
+  "documentationUrl": "https://github.com/qompassai/seahawk",
+  "name": "Seahawk",
+  "provider": {
+    "organization": "Qompass AI",
+    "url": "https://qompass.ai"
+  },
+  "skills": [
+    {
+      "description": "Brokerage status, the downstream surface, and the append-only op log; every tools/call must carry the agent token, which the guard verifies and strips from the frame before forwarding (seahawk_oplog, seahawk_status, seahawk_surface).",
+      "id": "broker-guard",
+      "name": "Broker guard and status",
+      "tags": [
+        "mcp"
+      ]
+    },
+    {
+      "description": "blender.artifact_validate: Validate a stroke artifact broker-side (schema, bounds, exclusion set, content hash); never touches the provider; blender.blend_save: [execute-class: default-deny — requires policy enablement and a per-call operator token] Save the working scene to an explicit; blender.contact_sheet: [execute-class: default-deny — requires policy enablement and a per-call operator token] Composite rendered frames (a take_render output set, each under a policy render root) onto one sheet image under a policy export root — the eye-gate surface for motion; blender.curve_apply: Replace one channel's keys with an artifact channel's, verbatim: keyframe points are constructed from the data, never through Blender's keying operators; blender.curve_capture: Transcribe one channel in full — keys, handles, handle types, easing, extrapolation — into the DESIGN-ANIM §1; blender.gp_capture: Capture a Grease Pencil object's strokes as a seahawk; blender.gp_capture_range: Capture every drawing of a named GP (object, layer) over a frame range into a take GP track, emitting the per-frame seahawk; blender.gp_replay: Replay a gp_strokes artifact into the scene as the Grease Pencil object its target names; blender.gp_replay_range: Replay a take GP track: place each referenced drawing at its frame via the v1 replay path; blender.image_export_png: [execute-class: default-deny — requires policy enablement and a per-call operator token] Export a named image datablock to a PNG under a policy export root; blender.paint_apply: Apply a paint_batch artifact to the target image with the provider's rasterizer (round dabs, fixed spacing — same batch, same pixels); blender.pose_apply: Write a pose artifact's values into the live scene as keys at the pose's frame (scene-hash binding checked before mutation); blender.pose_capture: Capture a pose at one frame: each bound action's channels, F-curves evaluated mathematically at that frame (the scene's current frame never moves); blender.proof_render: [execute-class: default-deny — requires policy enablement and a per-call operator token] Render the open scene to a PNG under a policy render root (fixed engine settings from the scene); blender.rig_apply: Build rig structure from a rigbuild artifact: create bones (hierarchy as data), pose-bone constraints, and vertex-group weights on the armature of the bound scene (scene-hash binding checked before mutation; creates, never overwrites existing bones); blender.scene_census: Mesh census of the open scene: per-object vertex/face counts + estate content digest over vertex data; blender.scene_open: [execute-class: default-deny — requires policy enablement and a per-call operator token] Open a; blender.session_status: Provider session status: Blender build string (the pinned-build gate reads it), provider version, scene open or not; blender.shells_along_flow: Place shells along each flow curve of a flow_curves artifact: roots spaced along the curve, shells following its sub-arcs; blender.sim_bake: [execute-class: default-deny — requires policy enablement and a per-call operator token] Bake the named objects' evaluated motion over a frame range into per-frame keys, returned in DESIGN-ANIM §1; blender.stroke_to_shell: Convert each stroke of a flow_curves artifact into one closed hair-shell mesh (fixed arc-length resample, parallel-transport frames, UVs on the atlas tile); blender.take_apply: Apply a take to its bound scene (hash checked first): construct/replace the actions' channel data, replay the GP tracks; blender.take_capture: Transcribe the bound scene's authored animation into a seahawk; blender.take_export: [execute-class: default-deny — requires policy enablement and a per-call operator token] Transform a take into the D-1397 timeline compiler's input form (lossless: handles and easing carried in full), written under a policy export root; blender.take_render: [execute-class: default-deny — requires policy enablement and a per-call operator token] Apply a take (hash-checked) and render its full frame range as a PNG sequence under a policy render root — one gated op, so the frames an eye gate judges are provably the artifact's motion; blender.take_validate: Validate a take or pose artifact broker-side (schema, bounds, exclusion set, channel grammar, content hash); never touches the provider; code.feedback: Code feedback for brokered engine work (read-class, D-230): per file — LSP diagnostics, lint verdicts, format changed flags (routes in the checks property), sha256, route provenance; godot.inspect: Inspect one Godot project (read-class): name, main scene, and feature set from project; godot.run_script: [execute-class: default-deny — requires policy enablement and a per-call operator token] Run one GDScript (extends SceneTree or MainLoop) headless inside its project and return its stdout/stderr tails with the exit code; godot.status: Godot adapter status (read-class): the configured binary and the engine version it reports; gui.act_verified: [actuate-class: default-deny — requires gui; gui.ground: [grounding-class: default-deny — requires policy enablement] Ground a natural-language target in a frame from gui; gui.observe: Observe a registered GUI app WITH display geometry (read-class): window screenshot + rectangle + display geometry (root resolution, scale factor, virtual-vs-live); seahawk_acquire: [acquisition lane, D-246/D-248: decide()-gated, op-logged] Corpus acquisition, one verb; stdio.blender.api_docs_search: Search the Python API of the running Blender (types, properties, operators) by live RNA introspection, so results always match the installed version; stdio.blender.blend_file_summary: Summary of the open; stdio.blender.blend_open: [execute-class: default-deny — requires policy enablement and a per-call operator token] Open a; stdio.blender.blend_save: [execute-class: default-deny — requires policy enablement and a per-call operator token] Save the live file to a; stdio.blender.bridge_status: Is the live Blender reachable? Returns Blender version, headless or GUI, open file, pid, and the write-lock state (holder, queue, lease); stdio.blender.collection_summary: The collection tree (from the scene root, or from a named collection) with objects per collection and visibility flags, plus collections not linked into any scene; stdio.blender.execute_code: [execute-class: default-deny — requires policy enablement and a per-call operator token] Run bpy Python in the live Blender through the gate; stdio.blender.list_objects: List objects in the active scene (or in one collection, recursively) with type, parent, location and collections; stdio.blender.lock_acquire: Take the single write lock, or join the FIFO queue if another session holds it; stdio.blender.lock_release: Release the write lock (granting it to the next queued session) or leave the queue; stdio.blender.lock_status: Who holds the write lock (owner, lane stamp, lease remaining) and who is queued; stdio.blender.object_summary: Everything about one object: transforms (local and world), dimensions, world bounding box, parent/children, collections, visibility, modifiers, constraints, materials, action, and type-specific data (mesh counts and shape keys, camera lens, light energy, bone count); stdio.blender.render_thumbnail: Small render from the scene camera (longest edge 16; stdio.blender.render_viewport: Render the scene camera at up to 2048 px per edge with WORKBENCH (clay/blocking look), EEVEE or CPU CYCLES, returned inline as a PNG with its sha256; stdio.blender.scene_spec_apply: Rebuild the active scene from a scene-spec file (replace mode: removes the scene's objects and collections first; meshes become boxes spanning their proxy bounds); stdio.blender.scene_spec_export: Write the active scene's blocking-level state to a scene-spec JSON file in the project tree (schema blender-gate/scene-spec/v1): frame range, fps, resolution, camera, collection tree, and per object type, collections, parent, transforms and camera/light/empty data; meshes as proxy bounds; stdio.blender.session_close: Close a session; releases the write lock (passing it to the next queued session) or leaves the queue; stdio.blender.session_open: Open a session as a named scene owner, stamped with origin_lane and content_label (D-1030); stdio.blender.viewport_navigate: Move the 3D viewport's view (not the scene): preset view (FRONT/BACK/LEFT/RIGHT/TOP/BOTTOM/CAMERA), frame ALL or SELECTED, or explicit location / rotation quaternion / distance / PERSP-ORTHO; stdio.blender.viewport_screenshot: Screenshot of the largest open 3D viewport, returned inline as a PNG; target.list: Target adapter declarations (read-class): every automation target this broker can drive — Unreal, Blender, Unity, Godot, and the generic-GUI floor when configured — with its depth (scripted-deep vs generic-floor), its declared capabilities, and its last-known attach state (null = never probed; listing never probes); unity.inspect: Inspect one Unity project (read-class): its declared Editor version, the Editor binary that serves it, and the scene census under Assets; unity.projects: The Unity Hub project list, as the unity CLI reports it (read-class); unity.run_method: [execute-class: default-deny — requires policy enablement and a per-call operator token] Run one public static Editor method in batchmode and return the Editor log tail with the exit code; unity.status: Unity adapter status (read-class): unity CLI version, installed Editor versions, connected Editors (blender.artifact_validate, blender.blend_save, blender.contact_sheet, blender.curve_apply, blender.curve_capture, blender.gp_capture, blender.gp_capture_range, blender.gp_replay, blender.gp_replay_range, blender.image_export_png, blender.paint_apply, blender.pose_apply, blender.pose_capture, blender.proof_render, blender.rig_apply, blender.scene_census, blender.scene_open, blender.session_status, blender.shells_along_flow, blender.sim_bake, blender.stroke_to_shell, blender.take_apply, blender.take_capture, blender.take_export, blender.take_render, blender.take_validate, code.feedback, godot.inspect, godot.run_script, godot.status, gui.act_verified, gui.ground, gui.observe, seahawk_acquire, stdio.blender.api_docs_search, stdio.blender.blend_file_summary, stdio.blender.blend_open, stdio.blender.blend_save, stdio.blender.bridge_status, stdio.blender.collection_summary, stdio.blender.execute_code, stdio.blender.list_objects, stdio.blender.lock_acquire, stdio.blender.lock_release, stdio.blender.lock_status, stdio.blender.object_summary, stdio.blender.render_thumbnail, stdio.blender.render_viewport, stdio.blender.scene_spec_apply, stdio.blender.scene_spec_export, stdio.blender.session_close, stdio.blender.session_open, stdio.blender.viewport_navigate, stdio.blender.viewport_screenshot, target.list, unity.inspect, unity.projects, unity.run_method, unity.status).",
+      "id": "seahawk-surface",
+      "name": "seahawk surface",
+      "tags": [
+        "mcp"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "https://qompass.ai/extensions/mcp-interface/v1",
+      "protocolVersion": "1.0",
+      "url": "/opt/seahawk/bin/seahawk"
+    }
+  ],
+  "version": "0.3.1"
+}
