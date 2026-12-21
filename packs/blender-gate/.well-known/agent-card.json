@@ -1,0 +1,108 @@
+{
+  "capabilities": {
+    "extensions": [
+      {
+        "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
+        "params": {
+          "generatedFrom": {
+            "date": "2026-12-10",
+            "generator": "gunsmith 0.4.0",
+            "sourceCommit": "88903bd"
+          },
+          "implementation": "rmcp",
+          "interface": "mcp",
+          "invocation": {
+            "args": [
+              "serve"
+            ],
+            "command": "/opt/blender-gate/bin/blender-gate",
+            "protocolEra": "2026-07-28",
+            "transport": "stdio"
+          },
+          "registryName": "ai.qompass/blender-gate",
+          "tools": [
+            "api_docs_search",
+            "blend_file_summary",
+            "blend_open",
+            "blend_save",
+            "bridge_status",
+            "collection_summary",
+            "execute_code",
+            "list_objects",
+            "lock_acquire",
+            "lock_release",
+            "lock_status",
+            "object_summary",
+            "render_thumbnail",
+            "render_viewport",
+            "scene_spec_apply",
+            "scene_spec_export",
+            "session_close",
+            "session_open",
+            "viewport_navigate",
+            "viewport_screenshot"
+          ]
+        },
+        "required": false,
+        "uri": "https://qompass.ai/extensions/mcp-interface/v1"
+      }
+    ],
+    "pushNotifications": false,
+    "streaming": false
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "description": "Live Blender MCP for any estate model: summaries, renders, screenshots, viewport navigation and API search pass freely; writes serialize through a single-writer session lock with a named scene owner; execute_code runs only through a default-deny decide() gate with preview-before-run and an audit record per attempt. Every session is stamped origin_lane + content_label, and nsfw-built scenes cannot open into sfw sessions without an Owner reclassification record. Requires the blender-gate add-on listening inside Blender. This card is a discovery record and capability manifest; blender-gate does not expose an A2A endpoint.",
+  "documentationUrl": "https://github.com/qompassai/blender-gate",
+  "name": "Blender Gate",
+  "provider": {
+    "organization": "Qompass AI",
+    "url": "https://qompass.ai"
+  },
+  "skills": [
+    {
+      "description": "Read the live .blend: file, object and collection summaries, scene-camera renders, viewport screenshots and navigation, and live API search (api_docs_search, blend_file_summary, bridge_status, collection_summary, list_objects, object_summary, render_thumbnail, render_viewport, viewport_navigate, viewport_screenshot).",
+      "id": "scene-inspection",
+      "name": "Scene inspection",
+      "tags": [
+        "mcp"
+      ]
+    },
+    {
+      "description": "Lane-stamped sessions and the single-writer lock with a FIFO queue and lease, so several models share one live Blender (lock_acquire, lock_release, lock_status, session_close, session_open).",
+      "id": "shared-scene-lock",
+      "name": "Shared scene lock",
+      "tags": [
+        "mcp"
+      ]
+    },
+    {
+      "description": "Run bpy code through the default-deny decide (blend_open, blend_save, execute_code).",
+      "id": "gated-execution",
+      "name": "Gated execution",
+      "tags": [
+        "mcp"
+      ]
+    },
+    {
+      "description": "Keep scene state in the project tree as a deterministic scene-spec file, and rebuild a scene from it (scene_spec_apply, scene_spec_export).",
+      "id": "scene-spec",
+      "name": "Scene spec",
+      "tags": [
+        "mcp"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "https://qompass.ai/extensions/mcp-interface/v1",
+      "protocolVersion": "1.0",
+      "url": "/opt/blender-gate/bin/blender-gate"
+    }
+  ],
+  "version": "0.2.0"
+}

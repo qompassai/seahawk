@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "ai.qompass/blender-gate/generated-from": {
+        "date": "2026-12-10",
+        "generator": "gunsmith 0.4.0",
+        "sourceCommit": "88903bd"
+      },
+      "ai.qompass/identity": {
+        "about": "https://qompass.ai/about",
+        "contact": "mailto:map@qompass.ai",
+        "githubOrganization": "https://github.com/qompassai",
+        "huggingFace": "https://huggingface.co/qompass",
+        "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
+        "orcid": "https://orcid.org/0000-0002-0302-4812",
+        "publisher": "Qompass AI",
+        "zenodoCommunity": "https://zenodo.org/communities/qompassai"
+      }
+    }
+  },
+  "description": "Live Blender MCP: read tools, a single-writer session lock, and an audited default-deny execute_code gate under lane law.",
+  "name": "ai.qompass/blender-gate",
+  "packages": [
+    {
+      "identifier": "blender-gate",
+      "registryType": "cargo",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.2.0"
+    }
+  ],
+  "title": "Blender Gate",
+  "version": "0.2.0"
+}
