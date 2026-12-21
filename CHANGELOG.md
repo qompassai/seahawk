@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Blender pack fold (2026-12-21, Owner ruling): blender-gate folded in
+  as the stdio downstream `packs/blender-gate/` (subtree import,
+  history preserved), brokered as `stdio.blender.*` — 11 read /
+  6 write / 3 execute class overrides in `seahawk.example.toml`.
+  The gate keeps its own guard (decide(), lane stamps, lock, audit).
+- Modern-era stdio settle (2026-12-21): a modern-only downstream
+  refuses the classic `initialize` handshake with a signature
+  refusal (requested == supported == the offered 2026-07-28);
+  `stddown` now settles that shape with an era-`_meta`
+  `tools/list` probe and carries the `_meta` on every later
+  frame of the session (`era::era_meta`,
+  `era::is_modern_shape_refusal`). Classic-era negotiation is
+  unchanged. The stdio fixture gained a faithful `modern` mode
+  (both copies) with a regression test — the fleet's real modern
+  servers (rmcp) never accepted `initialize`, so the fold's
+  first probe run failed 40 of 41 checks against the old client.
+
 - Fleet shape cure (2026-12-11): the agent card invocation now names the
   installed member `/opt/seahawk/bin/seahawk` (was `~/.local/bin/seahawk`),
   in both the invocation block and `supportedInterfaces`. No code change.

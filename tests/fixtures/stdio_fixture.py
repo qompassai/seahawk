@@ -3,6 +3,7 @@ import os
 import sys
 
 ERA = os.environ.get("FIXTURE_ERA", "2026-07-28")
+MODERN_ONLY = os.environ.get("FIXTURE_MODE") == "modern"
 
 TOOLS = [
     {
@@ -31,6 +32,11 @@ TOOLS = [
 ]
 
 
+def modern_meta_ok(frame):
+    meta = (frame.get("params") or {}).get("_meta") or {}
+    return meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -51,6 +57,24 @@ def main():
         fid = frame.get("id")
         if method == "initialize":
             offered = (frame.get("params") or {}).get("protocolVersion")
+            if MODERN_ONLY:
+                # The modern era's signature refusal: the offered
+                # version is the sole supported one, yet the
+                # handshake itself is refused (the rmcp shape).
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {
+                                "requested": offered,
+                                "supported": ["2026-07-28"],
+                            },
+                        },
+                    })
+                continue
             if offered != ERA:
                 if fid is not None:
                     send({
@@ -73,9 +97,31 @@ def main():
                     },
                 })
         elif method == "tools/list":
+            if MODERN_ONLY and not modern_meta_ok(frame):
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                        },
+                    })
+                continue
             if fid is not None:
                 send({"jsonrpc": "2.0", "id": fid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
+            if MODERN_ONLY and not modern_meta_ok(frame):
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                        },
+                    })
+                continue
             params = frame.get("params") or {}
             name = params.get("name")
             args = params.get("arguments") or {}

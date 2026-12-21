@@ -162,6 +162,52 @@ quarantine_dir = "seahawk-quarantine"
 # export_roots = []    # image_export_png may write under these
 # render_roots = []    # proof_render may write under these
 
+
+# Blender pack (folded from blender-gate, 2026-12-21): the gate
+# binary ships beside seahawk as /opt/seahawk/bin/blender-gate
+# and is brokered as the stdio downstream below. Uncomment the
+# [[stdio]] block and add the [policy] entries to enable it.
+# The gate keeps its own guard (decide(), lane stamps, lock,
+# audit) and its XDG policy at ~/.config/blender-gate/policy.json.
+#
+# [[stdio]]
+# id = "blender"
+# command = "/opt/seahawk/bin/blender-gate"
+# args = ["serve"]
+# env = {}
+# timeout_secs = 120
+# max_restarts = 3
+#
+# [policy] additions:
+# write_file_roots += ["<scene-spec tree root>"]  (scene_spec_apply's
+#   spec path is a file-path write arg; the guard refuses it
+#   before the downstream is contacted until a root names it)
+# execute_enabled += ["stdio.blender.execute_code",
+#                     "stdio.blender.blend_open",
+#                     "stdio.blender.blend_save"]
+# class_overrides += {
+#   "stdio.blender.bridge_status" = "read",
+#   "stdio.blender.blend_file_summary" = "read",
+#   "stdio.blender.list_objects" = "read",
+#   "stdio.blender.object_summary" = "read",
+#   "stdio.blender.collection_summary" = "read",
+#   "stdio.blender.viewport_screenshot" = "read",
+#   "stdio.blender.viewport_navigate" = "read",
+#   "stdio.blender.render_thumbnail" = "read",
+#   "stdio.blender.render_viewport" = "read",
+#   "stdio.blender.api_docs_search" = "read",
+#   "stdio.blender.scene_spec_export" = "read",
+#   "stdio.blender.session_open" = "write",
+#   "stdio.blender.session_close" = "write",
+#   "stdio.blender.lock_acquire" = "write",
+#   "stdio.blender.lock_release" = "write",
+#   "stdio.blender.lock_status" = "write",
+#   "stdio.blender.scene_spec_apply" = "write",
+#   "stdio.blender.execute_code" = "execute",
+#   "stdio.blender.blend_open" = "execute",
+#   "stdio.blender.blend_save" = "execute",
+# }
+
 # Stdio downstreams: MCP servers Seahawk spawns and supervises
 # as child processes and brokers under the `stdio` profile pack
 # (tools served as stdio.<id>.<tool>). Registration exists ONLY

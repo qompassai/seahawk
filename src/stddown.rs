@@ -603,11 +603,17 @@ impl Session {
     }
 
     /// Runs the era negotiation walk: offers each version from
-    /// `era::offer_sequence` in order until one initializes,
+    /// `era::offer_sequence` in order until one settles,
     /// adopting the version the downstream returns (which must
     /// be a known era — `era::adopt` refuses anything else).
     /// A downstream that errors on every offer, or settles on
-    /// an unknown era, is an era refusal.
+    /// an unknown era, is an era refusal. The modern offer has
+    /// a second settle path: a modern-only downstream refuses
+    /// the `initialize` handshake itself with the signature
+    /// refusal (`era::is_modern_shape_refusal`), and settles
+    /// when a request arrives carrying the era `_meta` — the
+    /// modern era has no handshake, so the probe IS the
+    /// session establishment.
     fn negotiate(&mut self, entry: &StdioConfig) -> StdResult<String> {
         let offers = era::offer_sequence(entry.era_pin.as_deref());
         if offers.is_empty() {
@@ -625,8 +631,22 @@ impl Session {
             match self.request("initialize", Some(params)) {
                 Ok(frame) => {
                     if let Some(error) = frame.get("error") {
-                        // An error frame is an offer refusal:
-                        // walk to the next known era.
+                        // The modern era's signature refusal:
+                        // the downstream supports exactly the
+                        // offered version but not via
+                        // `initialize`. Settle the modern way —
+                        // a tools/list carrying the era `_meta`.
+                        if era::is_modern_shape_refusal(error, offer) {
+                            match self.try_modern_settle() {
+                                Ok(adopted) => return Ok(adopted),
+                                Err(StdioError::Unavailable(message)) => {
+                                    return Err(StdioError::Unavailable(message));
+                                }
+                                Err(other) => return Err(other),
+                            }
+                        }
+                        // Any other error frame is an offer
+                        // refusal: walk to the next known era.
                         let message = error
                             .get("message")
                             .and_then(Value::as_str)
@@ -666,6 +686,40 @@ impl Session {
         ))))
     }
 
+    /// The modern-era settle probe: a `tools/list` whose
+    /// params carry the era `_meta`. A modern-only downstream
+    /// answers it with its surface, and the session is the
+    /// modern era from that answer on — every later request
+    /// carries the same `_meta` (see `request`). An error
+    /// frame is an era refusal naming the probe; a transport
+    /// failure is an `Unavailable`, as in the offer walk.
+    fn try_modern_settle(&mut self) -> StdResult<String> {
+        let params = json!({"_meta": era::era_meta(env!("CARGO_PKG_VERSION"))});
+        match self.request("tools/list", Some(params)) {
+            Ok(frame) => {
+                if let Some(error) = frame.get("error") {
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("downstream error");
+                    return Err(StdioError::Era(era::EraRefusal(format!(
+                        "modern-era settle probe (tools/list with era _meta) \
+                         refused: downstream error: {message}"
+                    ))));
+                }
+                if frame.get("result").is_none() {
+                    return Err(StdioError::Era(era::EraRefusal(
+                        "modern-era settle probe answered with neither result                          nor error; there is no session to adopt"
+                            .to_string(),
+                    )));
+                }
+                self.era = Some(era::MODERN_ERA.to_string());
+                Ok(era::MODERN_ERA.to_string())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     /// One JSON-RPC request/response round trip. Returns the
     /// full response frame; an error frame is an `Unavailable`
     /// carrying "downstream error" (the negotiate walk keys on
@@ -689,6 +743,23 @@ impl Session {
         let mut body = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             body["params"] = params;
+        }
+        // A modern-era session carries its era on every frame:
+        // the `_meta` that settled the session rides each
+        // request, or the downstream refuses it. Classic-era
+        // sessions never gain the meta — their frames stay
+        // exactly what their era's shape has always been.
+        if self.era.as_deref() == Some(era::MODERN_ERA) {
+            if !body["params"].is_object() {
+                body["params"] = json!({});
+            }
+            let params = body["params"].as_object_mut().expect("params object");
+            if !params.contains_key("_meta") {
+                params.insert(
+                    "_meta".to_string(),
+                    era::era_meta(env!("CARGO_PKG_VERSION")),
+                );
+            }
         }
         self.send_line(&body)?;
         let deadline = Instant::now() + self.timeout;
@@ -798,6 +869,7 @@ import os
 import sys
 
 ERA = os.environ.get("FIXTURE_ERA", "2026-07-28")
+MODERN_ONLY = os.environ.get("FIXTURE_MODE") == "modern"
 
 TOOLS = [
     {
@@ -826,6 +898,11 @@ TOOLS = [
 ]
 
 
+def modern_meta_ok(frame):
+    meta = (frame.get("params") or {}).get("_meta") or {}
+    return meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -846,6 +923,24 @@ def main():
         fid = frame.get("id")
         if method == "initialize":
             offered = (frame.get("params") or {}).get("protocolVersion")
+            if MODERN_ONLY:
+                # The modern era's signature refusal: the offered
+                # version is the sole supported one, yet the
+                # handshake itself is refused (the rmcp shape).
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {
+                                "requested": offered,
+                                "supported": ["2026-07-28"],
+                            },
+                        },
+                    })
+                continue
             if offered != ERA:
                 if fid is not None:
                     send({
@@ -868,9 +963,31 @@ def main():
                     },
                 })
         elif method == "tools/list":
+            if MODERN_ONLY and not modern_meta_ok(frame):
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                        },
+                    })
+                continue
             if fid is not None:
                 send({"jsonrpc": "2.0", "id": fid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
+            if MODERN_ONLY and not modern_meta_ok(frame):
+                if fid is not None:
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": fid,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                        },
+                    })
+                continue
             params = frame.get("params") or {}
             name = params.get("name")
             args = params.get("arguments") or {}
@@ -916,6 +1033,15 @@ if __name__ == "__main__":
     }
 
     fn fx_config(era: &str, pin: Option<&str>, max_restarts: u32) -> Arc<Config> {
+        fx_config_env(era, pin, max_restarts, "")
+    }
+
+    fn fx_config_env(
+        era: &str,
+        pin: Option<&str>,
+        max_restarts: u32,
+        extra_env: &str,
+    ) -> Arc<Config> {
         let pin_line = match pin {
             Some(pin) => format!("era = \"{pin}\"\n"),
             None => String::new(),
@@ -926,13 +1052,14 @@ if __name__ == "__main__":
              id = \"fx\"\n\
              command = \"python3\"\n\
              args = [\"{}\"]\n\
-             env = {{ FIXTURE_ERA = \"{era}\" }}\n\
+             env = {{ FIXTURE_ERA = \"{era}\"{extra_env} }}\n\
              timeout_secs = 10\n\
              max_restarts = {max_restarts}\n\
              {pin_line}\
              [policy]\n\
              class_overrides = {{ \"stdio.fx.echo\" = \"read\", \"stdio.fx.note\" = \"write\" }}\n",
-            fixture_path().display()
+            fixture_path().display(),
+            extra_env = extra_env
         );
         Arc::new(Config::parse(&text).expect("fixture config parses"))
     }
@@ -960,6 +1087,33 @@ if __name__ == "__main__":
             snapshot.surface.unclassified_names,
             vec!["stdio.fx.crash".to_string()]
         );
+        let result = handle
+            .call_tool("echo", &json!({"text": "hello"}))
+            .expect("echo call");
+        assert_eq!(result["content"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn modern_only_downstream_settles_without_initialize() {
+        // The fleet's real modern shape (blender-gate via rmcp):
+        // `initialize` is refused with the signature refusal
+        // even at the supported version; requests settle and
+        // serve only when they carry the era `_meta`. Seahawk
+        // must settle the session the modern way and keep the
+        // meta on every later frame — the echo call below
+        // proves the call path, not just the surface build.
+        let config = fx_config_env("2026-07-28", None, 3, ", FIXTURE_MODE = \"modern\"");
+        let registry = fx_registry(&config);
+        let handle = registry.get("fx").expect("fx registered");
+        let snapshot = handle.surface(&config).expect("surface builds");
+        assert_eq!(snapshot.era, "2026-07-28");
+        let names: Vec<&str> = snapshot
+            .surface
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["stdio.fx.echo", "stdio.fx.note"]);
         let result = handle
             .call_tool("echo", &json!({"text": "hello"}))
             .expect("echo call");

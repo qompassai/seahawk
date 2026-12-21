@@ -118,6 +118,51 @@ pub fn adopt(offered: &str, returned: Option<&str>) -> Result<String, EraRefusal
     )))
 }
 
+/// The per-request `_meta` a modern-era (2026-07-28) session
+/// carries on every south frame. The modern era has NO
+/// `initialize` handshake: the era, client identity, and client
+/// capabilities travel in each request's `_meta` under the
+/// `io.modelcontextprotocol/` keys, exactly as Seahawk's own
+/// agent-side clients present them north. A modern-only
+/// downstream (the fleet's own servers are the type specimen)
+/// refuses a classic `initialize` — even one offering the very
+/// version it supports — so this meta is the whole session
+/// establishment for that era.
+pub fn era_meta(client_version: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN_ERA,
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "seahawk",
+            "version": client_version
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// Whether an `initialize` error frame is the modern era's
+/// signature refusal: the downstream reports the offered
+/// version as BOTH the requested version and the sole supported
+/// version, yet refuses the handshake itself. That combination
+/// is a modern-only server announcing "this version, but not
+/// via `initialize`" — the cue for the caller to settle the
+/// session the modern way (a `_meta`-carrying request) instead
+/// of walking to an older era the server does not speak. A
+/// legacy server refusing the modern offer names its own era
+/// in `supported`, which never matches this shape.
+pub fn is_modern_shape_refusal(error: &Value, offered: &str) -> bool {
+    if offered != MODERN_ERA {
+        return false;
+    }
+    let Some(data) = error.get("data") else {
+        return false;
+    };
+    data.get("requested").and_then(Value::as_str) == Some(offered)
+        && data
+            .get("supported")
+            .and_then(Value::as_array)
+            .is_some_and(|supported| supported.len() == 1 && supported[0].as_str() == Some(offered))
+}
+
 /// The `initialize` params Seahawk sends a stdio downstream for
 /// `era`. The shape is identical across every known era —
 /// protocolVersion, empty capabilities, clientInfo — which is
@@ -248,6 +293,43 @@ mod tests {
             assert_eq!(params["clientInfo"]["name"], "seahawk");
             assert_eq!(params["capabilities"], json!({}));
         }
+    }
+
+    #[test]
+    fn era_meta_carries_the_modern_session_in_meta() {
+        let meta = era_meta("0.3.1");
+        assert_eq!(meta["io.modelcontextprotocol/protocolVersion"], MODERN_ERA);
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"]["name"],
+            "seahawk"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"]["version"],
+            "0.3.1"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn modern_shape_refusal_matches_only_the_signature() {
+        // The rmcp modern-era refusal: requested == supported
+        // == the offered modern version, handshake refused.
+        let signature = json!({"code": -32022, "message": "Unsupported protocol version",
+            "data": {"requested": "2026-07-28", "supported": ["2026-07-28"]}});
+        assert!(is_modern_shape_refusal(&signature, MODERN_ERA));
+        // A legacy server refusing the modern offer names its
+        // own era instead: not the signature, the walk goes on.
+        let legacy = json!({"code": -32002, "message": "unsupported protocol version",
+            "data": {"requested": "2026-07-28", "supported": ["2025-03-26"]}});
+        assert!(!is_modern_shape_refusal(&legacy, MODERN_ERA));
+        // No data payload, or a non-modern offer: never the
+        // signature.
+        let bare = json!({"code": -32002, "message": "unsupported"});
+        assert!(!is_modern_shape_refusal(&bare, MODERN_ERA));
+        assert!(!is_modern_shape_refusal(&signature, "2025-03-26"));
     }
 
     #[test]
