@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Bounded key-hold on the GUI actuate surface (0.4.0): the `key`
+  action of `gui.<app>.actuate` gains an optional `hold_ms`
+  argument (0..=5000, default 0 = the historical tap). Press and
+  release are issued by the same call — after a flushed press the
+  release is unconditional — so a hold can never outlive the call
+  that started it, and the broker holds no cross-call key state.
+  This cures brokered play of poll-based applications (per-frame
+  key-state sampling never observes a zero-duration tap): the
+  Seahawk playthrough pilot's Boragon match ran with an
+  effectively input-less player (15 point-blank attack taps, zero
+  damage; a polled F5 never fired). Over-cap, negative,
+  fractional, and string holds are refused as argument failures,
+  never clamped. Guard semantics unchanged: same decide() class
+  (actuate), same bracketing screenshots, same op-log discipline.
+
 - Blender pack fold (2026-12-21, Owner ruling): blender-gate folded in
   as the stdio downstream `packs/blender-gate/` (subtree import,
   history preserved), brokered as `stdio.blender.*` — 11 read /
