@@ -5,9 +5,9 @@
         "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
         "params": {
           "generatedFrom": {
-            "date": "2026-12-21",
+            "date": "2026-12-23",
             "generator": "gunsmith 0.15.0",
-            "sourceCommit": "84d9646"
+            "sourceCommit": "c13c7b6"
           },
           "implementation": "rmcp",
           "interface": "mcp",

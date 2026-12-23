@@ -13,9 +13,9 @@
         "zenodoCommunity": "https://zenodo.org/communities/qompassai"
       },
       "ai.qompass/seahawk/generated-from": {
-        "date": "2026-12-21",
+        "date": "2026-12-23",
         "generator": "gunsmith 0.15.0",
-        "sourceCommit": "84d9646"
+        "sourceCommit": "c13c7b6"
       }
     }
   },
