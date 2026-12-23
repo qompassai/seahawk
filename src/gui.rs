@@ -51,6 +51,15 @@ pub const MAX_FRAME_PIXELS: u64 = 16_777_216;
 /// screenshot, in milliseconds: long enough for the application
 /// to redraw, short enough to keep the broker responsive.
 pub const ACTUATION_SETTLE_MS: u64 = 150;
+/// Longest `key` hold, in milliseconds. The press and the
+/// release are issued by the same actuate call (see
+/// `ActuateAction::Key`), so a hold can never outlive the call
+/// that started it; the cap bounds even the pathological case
+/// (the broker killed mid-hold) to a key that was down for at
+/// most this long. Five seconds spans ~300 poll frames at
+/// 60 fps — far beyond any held movement/attack input a
+/// poll-based application samples for.
+pub const MAX_KEY_HOLD_MS: u64 = 5_000;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -132,6 +141,18 @@ pub enum ActuateAction {
     },
     Key {
         spec: String,
+        /// Milliseconds the main key stays down between press
+        /// and release. 0 (the default) is the historical tap:
+        /// press and release in a single flush, which a
+        /// poll-based application (per-frame key-state sampling)
+        /// never observes — the key is down for zero sampled
+        /// instants. A bounded hold spans real sampled instants.
+        /// Press and release stay inside this one call: the
+        /// broker holds no cross-call key state, so there is no
+        /// key-down without its key-up, and the release after a
+        /// flushed press is unconditional (see the X11 backend's
+        /// `press_keysym`).
+        hold_ms: u64,
     },
     Type {
         text: String,
@@ -157,7 +178,13 @@ impl ActuateAction {
             Self::Focus => "focus".to_string(),
             Self::Click { x, y, button } => format!("click {x},{y} button {button}"),
             Self::DoubleClick { x, y } => format!("double_click {x},{y}"),
-            Self::Key { spec } => format!("key {spec}"),
+            Self::Key { spec, hold_ms } => {
+                if *hold_ms > 0 {
+                    format!("key {spec} hold {hold_ms}ms")
+                } else {
+                    format!("key {spec}")
+                }
+            }
             Self::Type { text } => format!("type {} chars", text.chars().count()),
             Self::Scroll { x, y, dx, dy } => format!("scroll {x},{y} dx {dx} dy {dy}"),
             Self::Drag {
@@ -206,6 +233,28 @@ fn arg_i32_default(args: &Value, field: &str, default: i32) -> GuiResult<i32> {
         return Ok(default);
     }
     arg_i32(args, field)
+}
+
+/// The optional `hold_ms` argument of the `key` action: a
+/// non-negative integer bounded by MAX_KEY_HOLD_MS. Absent = 0
+/// (a tap). Floats, strings, negatives, and over-cap values are
+/// argument failures — a hold is never silently clamped,
+/// because the caller asked for a duration this surface will
+/// not perform, and a clamped hold would lie about the input
+/// the application received.
+fn arg_hold_ms(args: &Value) -> GuiResult<u64> {
+    let Some(value) = args.get("hold_ms") else {
+        return Ok(0);
+    };
+    let ms = value.as_i64().ok_or_else(|| {
+        GuiError::bad_arguments("argument \"hold_ms\" must be an integer number of milliseconds")
+    })?;
+    if ms < 0 || ms > MAX_KEY_HOLD_MS as i64 {
+        return Err(GuiError::bad_arguments(format!(
+            "argument \"hold_ms\" is out of bounds (0..={MAX_KEY_HOLD_MS})"
+        )));
+    }
+    Ok(ms as u64)
 }
 
 /// A window-relative point coordinate: non-negative (negative
@@ -280,6 +329,7 @@ pub fn parse_actuate(args: &Value) -> GuiResult<ActuateAction> {
             }
             Ok(ActuateAction::Key {
                 spec: spec.to_string(),
+                hold_ms: arg_hold_ms(args)?,
             })
         }
         "type" => {
@@ -528,6 +578,10 @@ fn actuate_schema() -> Map<String, Value> {
     props.insert(
         "keys".to_string(),
         json!({"type": "string", "description": "For key: a key spec like \"Return\", \"Escape\", \"ctrl+s\", \"alt+F4\"."}),
+    );
+    props.insert(
+        "hold_ms".to_string(),
+        json!({"type": "integer", "minimum": 0, "maximum": MAX_KEY_HOLD_MS, "description": "For key: milliseconds the key stays down between press and release (default 0 = a tap). Poll-based applications that sample key state per frame only ever see a hold; press and release are issued by the same call, so a hold cannot outlive it."}),
     );
     props.insert(
         "text".to_string(),
@@ -993,10 +1047,23 @@ mod x11 {
             Ok(map)
         }
 
+        /// Presses one keysym, optionally holding it down for
+        /// `hold_ms` before releasing. With `hold_ms == 0` this
+        /// is the historical tap: press and release queued, one
+        /// flush. With a hold, the press is flushed first (so
+        /// the hold measures key-down time at the server, not
+        /// queue time) — and from that flushed press to the
+        /// release there is no early return: the release is
+        /// attempted unconditionally, so a key this call pressed
+        /// is released by this call. A hold therefore cannot
+        /// outlive the call that started it, whatever fails
+        /// afterwards; MAX_KEY_HOLD_MS bounds even a broker
+        /// killed mid-hold.
         fn press_keysym(
             &self,
             keymap: &std::collections::HashMap<u32, (u8, bool)>,
             keysym: u32,
+            hold_ms: u64,
         ) -> GuiResult<bool> {
             let Some(&(keycode, shifted)) = keymap.get(&keysym) else {
                 return Ok(false);
@@ -1010,13 +1077,28 @@ mod x11 {
                 self.fake_key(true, shift)?;
             }
             self.fake_key(true, keycode)?;
-            self.fake_key(false, keycode)?;
-            if let Some(shift) = shift_code {
-                self.fake_key(false, shift)?;
+            if hold_ms == 0 {
+                self.fake_key(false, keycode)?;
+                if let Some(shift) = shift_code {
+                    self.fake_key(false, shift)?;
+                }
+                self.conn
+                    .flush()
+                    .map_err(|e| GuiError::failed(format!("flush after key: {e}")))?;
+                return Ok(true);
             }
             self.conn
                 .flush()
-                .map_err(|e| GuiError::failed(format!("flush after key: {e}")))?;
+                .map_err(|e| GuiError::failed(format!("flush after key press: {e}")))?;
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            let release = self.fake_key(false, keycode);
+            let release_shift = shift_code.map(|shift| self.fake_key(false, shift));
+            let flush = self.conn.flush();
+            release?;
+            if let Some(release_shift) = release_shift {
+                release_shift?;
+            }
+            flush.map_err(|e| GuiError::failed(format!("flush after key: {e}")))?;
             Ok(true)
         }
 
@@ -1027,6 +1109,7 @@ mod x11 {
             &self,
             keymap: &std::collections::HashMap<u32, (u8, bool)>,
             spec: &str,
+            hold_ms: u64,
         ) -> GuiResult<()> {
             let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
             let (main, modifiers) = parts
@@ -1061,7 +1144,10 @@ mod x11 {
             for code in &modifier_codes {
                 self.fake_key(true, *code)?;
             }
-            let pressed = self.press_keysym(keymap, main_keysym)?;
+            // The modifiers wrap the hold: they go down first
+            // and come up only after the main key is released,
+            // so a held chord reads as a held chord.
+            let pressed = self.press_keysym(keymap, main_keysym, hold_ms)?;
             for code in modifier_codes.iter().rev() {
                 self.fake_key(false, *code)?;
             }
@@ -1115,10 +1201,10 @@ mod x11 {
                         .map_err(|e| GuiError::failed(format!("flush after double_click: {e}")))?;
                     Ok(json!({"double_clicked": [x, y]}))
                 }
-                ActuateAction::Key { spec } => {
+                ActuateAction::Key { spec, hold_ms } => {
                     let keymap = self.keymap()?;
-                    self.send_key_spec(&keymap, spec)?;
-                    Ok(json!({"key": spec}))
+                    self.send_key_spec(&keymap, spec, *hold_ms)?;
+                    Ok(json!({"key": spec, "hold_ms": hold_ms}))
                 }
                 ActuateAction::Type { text } => {
                     let keymap = self.keymap()?;
@@ -1134,7 +1220,7 @@ mod x11 {
                                 continue;
                             }
                         };
-                        if self.press_keysym(&keymap, keysym)? {
+                        if self.press_keysym(&keymap, keysym, 0)? {
                             typed += 1;
                         } else {
                             skipped += 1;
@@ -1472,7 +1558,8 @@ mod tests {
         assert_eq!(
             ok,
             ActuateAction::Key {
-                spec: "ctrl+s".to_string()
+                spec: "ctrl+s".to_string(),
+                hold_ms: 0
             }
         );
         let click = parse_actuate(&json!({"action": "click", "x": 3, "y": 4})).unwrap();
@@ -1481,6 +1568,59 @@ mod tests {
             ActuateAction::Click {
                 x: 3,
                 y: 4,
+                button: 1
+            }
+        );
+    }
+
+    #[test]
+    fn key_hold_is_optional_bounded_and_never_clamped() {
+        // A hold inside the cap parses verbatim and shows in
+        // the op-log description.
+        let held =
+            parse_actuate(&json!({"action": "key", "keys": "Right", "hold_ms": 250})).unwrap();
+        assert_eq!(
+            held,
+            ActuateAction::Key {
+                spec: "Right".to_string(),
+                hold_ms: 250
+            }
+        );
+        assert_eq!(held.describe(), "key Right hold 250ms");
+        // The cap itself is accepted.
+        let at_cap =
+            parse_actuate(&json!({"action": "key", "keys": "a", "hold_ms": MAX_KEY_HOLD_MS}))
+                .unwrap();
+        assert_eq!(
+            at_cap,
+            ActuateAction::Key {
+                spec: "a".to_string(),
+                hold_ms: MAX_KEY_HOLD_MS
+            }
+        );
+        // Over-cap, negative, fractional, and string holds are
+        // refused as argument failures — never clamped into a
+        // shorter hold than the caller asked for.
+        for bad in [
+            json!({"action": "key", "keys": "a", "hold_ms": MAX_KEY_HOLD_MS + 1}),
+            json!({"action": "key", "keys": "a", "hold_ms": -1}),
+            json!({"action": "key", "keys": "a", "hold_ms": 250.5}),
+            json!({"action": "key", "keys": "a", "hold_ms": "250"}),
+        ] {
+            match parse_actuate(&bad) {
+                Err(e) => assert_eq!(e.code, codes::BAD_ARGUMENTS, "{bad}"),
+                Ok(a) => panic!("invalid hold accepted: {a:?}"),
+            }
+        }
+        // hold_ms is a key-action argument only: other actions
+        // ignore it exactly as they ignore any foreign field.
+        let click =
+            parse_actuate(&json!({"action": "click", "x": 1, "y": 2, "hold_ms": 250})).unwrap();
+        assert_eq!(
+            click,
+            ActuateAction::Click {
+                x: 1,
+                y: 2,
                 button: 1
             }
         );
