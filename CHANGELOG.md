@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Multi-key chords on the GUI actuate surface (0.5.0): the `key`
+  action's `keys` argument also accepts an array of 1..=4 entries
+  — spec strings, or {"keys": spec, "hold_ms": ms, "delay_ms": ms}
+  objects with per-entry holds (0..=5000) and start delays
+  (0..=1000). The whole chord is resolved to keycodes and planned
+  as a pure press/release timeline before anything is pressed,
+  then executed on one connection with presses at the same
+  instant flushed together, so independent keys can be down on
+  the same sampled frame (Baragon's SP charge — Down+W — and its
+  other two-key verbs were unreachable through the single-key
+  surface). Duplicate keys across entries — including shifted
+  aliases — are refused at plan time; nothing is ever clamped.
+  Press and release still live inside the one call, with a
+  release-all guard on every exit path, so a chord cannot strand
+  a key. The scalar form is unchanged: one entry, same semantics,
+  same result payload. Guard semantics unchanged: same decide()
+  class (actuate), same bracketing screenshots, same op-log
+  discipline.
+
 - Bounded key-hold on the GUI actuate surface (0.4.0): the `key`
   action of `gui.<app>.actuate` gains an optional `hold_ms`
   argument (0..=5000, default 0 = the historical tap). Press and

@@ -60,6 +60,18 @@ pub const ACTUATION_SETTLE_MS: u64 = 150;
 /// 60 fps — far beyond any held movement/attack input a
 /// poll-based application samples for.
 pub const MAX_KEY_HOLD_MS: u64 = 5_000;
+/// Most entries in one `key` chord (the array form of `keys`).
+/// Four covers two-key chords with modifiers on both entries,
+/// and bounds the chord's worst-case span (see
+/// MAX_CHORD_DELAY_MS): the timeline's length is the maximum
+/// over entries of delay + hold, never the sum, so a chord
+/// blocks the serial broker barely longer than the single
+/// hold it generalises.
+pub const MAX_CHORD_KEYS: usize = 4;
+/// Latest an entry of a `key` chord may start, in milliseconds
+/// after the call begins. With MAX_KEY_HOLD_MS this caps one
+/// `key` call at ~6 s of input.
+pub const MAX_CHORD_DELAY_MS: u64 = 1_000;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -140,19 +152,11 @@ pub enum ActuateAction {
         y: i32,
     },
     Key {
-        spec: String,
-        /// Milliseconds the main key stays down between press
-        /// and release. 0 (the default) is the historical tap:
-        /// press and release in a single flush, which a
-        /// poll-based application (per-frame key-state sampling)
-        /// never observes — the key is down for zero sampled
-        /// instants. A bounded hold spans real sampled instants.
-        /// Press and release stay inside this one call: the
-        /// broker holds no cross-call key state, so there is no
-        /// key-down without its key-up, and the release after a
-        /// flushed press is unconditional (see the X11 backend's
-        /// `press_keysym`).
-        hold_ms: u64,
+        /// The chord to play: one or more entries pressed and
+        /// released inside this single call, as one planned
+        /// timeline (see `KeyEntry` and `plan_timeline`). The
+        /// scalar form of `keys` is exactly one entry.
+        entries: Vec<KeyEntry>,
     },
     Type {
         text: String,
@@ -171,6 +175,337 @@ pub enum ActuateAction {
     },
 }
 
+// ---------------------------------------------------------------------------
+// Key specs, chord entries, and the pure timeline planner
+// ---------------------------------------------------------------------------
+
+/// Keysym values (X11 protocol constants) for the named keys
+/// the `key`/`type` actions accept. ASCII printable keysyms
+/// are the codepoints themselves; the table covers the named
+/// specials. Keysym → keycode resolution runs through the
+/// server's live keyboard mapping (the X11 backend's step),
+/// so layout stays the server's business, not Seahawk's.
+fn named_keysym(name: &str) -> Option<u32> {
+    let keysym = match name {
+        "space" => 0x0020,
+        "tab" => 0xff09,
+        "return" | "enter" => 0xff0d,
+        "escape" | "esc" => 0xff1b,
+        "backspace" => 0xff08,
+        "delete" | "del" => 0xffff,
+        "insert" => 0xff63,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "pageup" | "page_up" => 0xff55,
+        "pagedown" | "page_down" => 0xff56,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "capslock" => 0xffe5,
+        "f1" => 0xffbe,
+        "f2" => 0xffbf,
+        "f3" => 0xffc0,
+        "f4" => 0xffc1,
+        "f5" => 0xffc2,
+        "f6" => 0xffc3,
+        "f7" => 0xffc4,
+        "f8" => 0xffc5,
+        "f9" => 0xffc6,
+        "f10" => 0xffc7,
+        "f11" => 0xffc8,
+        "f12" => 0xffc9,
+        _ => {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_graphic() => c as u32,
+                _ => return None,
+            }
+        }
+    };
+    Some(keysym)
+}
+
+const KEYSYM_SHIFT_L: u32 = 0xffe1;
+const KEYSYM_CONTROL_L: u32 = 0xffe3;
+const KEYSYM_ALT_L: u32 = 0xffe9;
+const KEYSYM_SUPER_L: u32 = 0xffeb;
+
+/// The keysym of a spec's modifier word. The modifier set is
+/// closed: anything else in modifier position is an argument
+/// failure — this is what refuses a second independent key
+/// spelled into modifier position (e.g. `Down+w`).
+fn modifier_keysym(name: &str) -> Option<u32> {
+    match name {
+        "ctrl" | "control" => Some(KEYSYM_CONTROL_L),
+        "shift" => Some(KEYSYM_SHIFT_L),
+        "alt" | "mod1" => Some(KEYSYM_ALT_L),
+        "super" | "win" | "cmd" | "meta" => Some(KEYSYM_SUPER_L),
+        _ => None,
+    }
+}
+
+/// The parsed grammar of one key spec, `modifier+…+main`:
+/// modifier (source word, keysym) pairs in spec order, and
+/// the main key's (source word, keysym). Pure — no server
+/// state; resolving keysyms to this server's keycodes is the
+/// X11 backend's step.
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedSpec {
+    modifiers: Vec<(String, u32)>,
+    main: (String, u32),
+}
+
+/// Parses one key spec. Unknown key names and unknown
+/// modifiers are argument failures, raised here — at parse
+/// time, before any backend is touched — with the same codes
+/// the backend raised them with when the grammar lived there.
+fn parse_key_spec(spec: &str) -> GuiResult<ParsedSpec> {
+    let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    let (main, modifiers) = parts
+        .split_last()
+        .ok_or_else(|| GuiError::bad_arguments("empty key spec"))?;
+    let main_keysym = named_keysym(&main.to_lowercase()).ok_or_else(|| {
+        GuiError::bad_arguments(format!("unknown key name {main:?} in spec {spec:?}"))
+    })?;
+    let mut parsed_modifiers: Vec<(String, u32)> = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        let lowered = modifier.to_lowercase();
+        let keysym = modifier_keysym(&lowered).ok_or_else(|| {
+            GuiError::bad_arguments(format!("unknown modifier {lowered:?} in key spec {spec:?}"))
+        })?;
+        parsed_modifiers.push(((*modifier).to_string(), keysym));
+    }
+    Ok(ParsedSpec {
+        modifiers: parsed_modifiers,
+        main: ((*main).to_string(), main_keysym),
+    })
+}
+
+/// One entry of a `key` action: a key spec, how long its keys
+/// stay down, and how long after the call begins it starts.
+/// The scalar form of `keys` parses to exactly one entry with
+/// `delay_ms` 0 — the historical single-key behaviour is the
+/// degenerate case of the chord timeline (see
+/// `plan_timeline`).
+///
+/// The hold: 0 is a tap (press and release at the same
+/// instant), which a poll-based application (per-frame
+/// key-state sampling) never observes; a bounded hold spans
+/// real sampled instants. Press and release stay inside the
+/// one call — the broker holds no cross-call key state, so
+/// there is no key-down without its key-up, and the release
+/// after a flushed press is unconditional (see the X11
+/// backend's chord execution).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyEntry {
+    pub spec: String,
+    pub hold_ms: u64,
+    pub delay_ms: u64,
+}
+
+/// Validates one key spec's length and grammar, returning it
+/// owned. Length first (the historical check), then grammar.
+fn checked_key_spec(spec: &str) -> GuiResult<String> {
+    if spec.is_empty() || spec.chars().count() > MAX_KEY_SPEC_CHARS {
+        return Err(GuiError::bad_arguments(format!(
+            "\"keys\" must be 1..={MAX_KEY_SPEC_CHARS} characters"
+        )));
+    }
+    parse_key_spec(spec)?;
+    Ok(spec.to_string())
+}
+
+/// A bounded millisecond field of a chord entry object:
+/// absent = the given default; present must be an integer in
+/// 0..=cap — negative, fractional, string, and over-cap
+/// values are refused, never clamped (the `arg_hold_ms`
+/// discipline, per entry).
+fn bounded_entry_ms(
+    entry: &Value,
+    field: &str,
+    cap: u64,
+    default: u64,
+    index: usize,
+) -> GuiResult<u64> {
+    let Some(value) = entry.get(field) else {
+        return Ok(default);
+    };
+    let ms = value.as_i64().ok_or_else(|| {
+        GuiError::bad_arguments(format!(
+            "chord entry {index}: \"{field}\" must be an integer number of milliseconds"
+        ))
+    })?;
+    if ms < 0 || ms > cap as i64 {
+        return Err(GuiError::bad_arguments(format!(
+            "chord entry {index}: \"{field}\" is out of bounds (0..={cap})"
+        )));
+    }
+    Ok(ms as u64)
+}
+
+/// One chord entry: a spec string (inheriting the call's
+/// top-level `hold_ms` as its hold, delay 0) or an object
+/// `{keys, hold_ms?, delay_ms?}`.
+fn parse_key_entry(item: &Value, index: usize, default_hold_ms: u64) -> GuiResult<KeyEntry> {
+    match item {
+        Value::String(spec) => Ok(KeyEntry {
+            spec: checked_key_spec(spec)?,
+            hold_ms: default_hold_ms,
+            delay_ms: 0,
+        }),
+        Value::Object(_) => {
+            let spec = item.get("keys").and_then(Value::as_str).ok_or_else(|| {
+                GuiError::bad_arguments(format!(
+                    "chord entry {index} requires a string \"keys\" spec"
+                ))
+            })?;
+            Ok(KeyEntry {
+                spec: checked_key_spec(spec)?,
+                hold_ms: bounded_entry_ms(
+                    item,
+                    "hold_ms",
+                    MAX_KEY_HOLD_MS,
+                    default_hold_ms,
+                    index,
+                )?,
+                delay_ms: bounded_entry_ms(item, "delay_ms", MAX_CHORD_DELAY_MS, 0, index)?,
+            })
+        }
+        _ => Err(GuiError::bad_arguments(format!(
+            "chord entry {index} must be a spec string or an object with a \"keys\" spec"
+        ))),
+    }
+}
+
+/// The `keys` argument of the `key` action: a spec string
+/// (one entry) or an array of 1..=MAX_CHORD_KEYS entries.
+fn parse_key_entries(args: &Value, default_hold_ms: u64) -> GuiResult<Vec<KeyEntry>> {
+    let Some(raw) = args.get("keys") else {
+        return Err(GuiError::bad_arguments(
+            "action \"key\" requires a \"keys\" argument: a spec string or an array of chord entries",
+        ));
+    };
+    let entries = match raw {
+        Value::String(spec) => vec![KeyEntry {
+            spec: checked_key_spec(spec)?,
+            hold_ms: default_hold_ms,
+            delay_ms: 0,
+        }],
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_CHORD_KEYS {
+                return Err(GuiError::bad_arguments(format!(
+                    "\"keys\" array must hold 1..={MAX_CHORD_KEYS} chord entries"
+                )));
+            }
+            let mut entries = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                entries.push(parse_key_entry(item, index, default_hold_ms)?);
+            }
+            entries
+        }
+        _ => {
+            return Err(GuiError::bad_arguments(
+                "\"keys\" must be a spec string or an array of chord entries",
+            ));
+        }
+    };
+    check_chord_duplicates(&entries)?;
+    Ok(entries)
+}
+
+/// Plan-time duplicate refusal: two entries that would press
+/// the same key — the same main key twice, or one entry's key
+/// colliding with another entry's modifier — corrupt
+/// press/release bookkeeping (double-press, early release),
+/// so the chord is refused before any press. The check runs
+/// on keysyms, including the Shift an uppercase main keysym
+/// implicitly occupies; the backend repeats it on resolved
+/// keycodes, which is authoritative for layout-level aliases
+/// (e.g. "a" vs "A" on the same keycode). Duplicates WITHIN
+/// one entry (e.g. `ctrl+control+s`) keep the historical
+/// tolerance: they press and release as listed.
+fn check_chord_duplicates(entries: &[KeyEntry]) -> GuiResult<()> {
+    let mut seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let parsed = parse_key_spec(&entry.spec)?;
+        let mut keysyms: Vec<u32> = parsed.modifiers.iter().map(|(_, keysym)| *keysym).collect();
+        keysyms.push(parsed.main.1);
+        if (0x41..=0x5a).contains(&parsed.main.1) {
+            keysyms.push(KEYSYM_SHIFT_L);
+        }
+        for keysym in keysyms {
+            match seen.get(&keysym) {
+                Some(&other) if other != index => {
+                    return Err(GuiError::bad_arguments(format!(
+                        "key chord entries {other} and {index} both use the same key \
+                         (keysym {keysym:#x}): duplicate keys in one chord are refused"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(keysym, index);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One chord entry after keycode resolution: the keycodes it
+/// presses, in press order (modifiers first, a shifted main
+/// key's Shift next, the main key last; release is the exact
+/// reverse), with its timing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedEntry {
+    pub codes: Vec<u8>,
+    pub hold_ms: u64,
+    pub delay_ms: u64,
+}
+
+/// One press or release in a chord timeline, at `at_ms`
+/// milliseconds after the call begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimelineEvent {
+    pub at_ms: u64,
+    pub keycode: u8,
+    pub press: bool,
+}
+
+/// The pure chord planner: entries in, the press/release
+/// timeline out. Each entry presses its keycodes at its
+/// delay and releases them (reverse order) at delay + hold.
+/// Events are sorted by offset with a stable sort, so events
+/// at the same instant keep generation order — an entry's
+/// presses precede its own releases, and a delay-0 chord's
+/// presses form one cluster the executor flushes together,
+/// inside a single frame interval at the server. The
+/// timeline is a value: fully computed (and unit-tested)
+/// before anything is pressed. Its span is max(delay + hold)
+/// over entries — bounded by MAX_CHORD_DELAY_MS +
+/// MAX_KEY_HOLD_MS, never the sum.
+pub fn plan_timeline(entries: &[ResolvedEntry]) -> Vec<TimelineEvent> {
+    let mut events: Vec<TimelineEvent> = Vec::new();
+    for entry in entries {
+        for &keycode in &entry.codes {
+            events.push(TimelineEvent {
+                at_ms: entry.delay_ms,
+                keycode,
+                press: true,
+            });
+        }
+        for &keycode in entry.codes.iter().rev() {
+            events.push(TimelineEvent {
+                at_ms: entry.delay_ms + entry.hold_ms,
+                keycode,
+                press: false,
+            });
+        }
+    }
+    events.sort_by_key(|event| event.at_ms);
+    events
+}
+
 impl ActuateAction {
     /// Short human description for the op log's target field.
     pub fn describe(&self) -> String {
@@ -178,11 +513,37 @@ impl ActuateAction {
             Self::Focus => "focus".to_string(),
             Self::Click { x, y, button } => format!("click {x},{y} button {button}"),
             Self::DoubleClick { x, y } => format!("double_click {x},{y}"),
-            Self::Key { spec, hold_ms } => {
-                if *hold_ms > 0 {
-                    format!("key {spec} hold {hold_ms}ms")
+            Self::Key { entries } => {
+                if entries.len() == 1 && entries[0].delay_ms == 0 {
+                    // The degenerate case renders exactly as the
+                    // pre-chord surface did, so op logs stay
+                    // comparable across the change.
+                    let entry = &entries[0];
+                    if entry.hold_ms > 0 {
+                        format!("key {} hold {}ms", entry.spec, entry.hold_ms)
+                    } else {
+                        format!("key {}", entry.spec)
+                    }
                 } else {
-                    format!("key {spec}")
+                    let joiner = if entries.iter().all(|entry| entry.delay_ms == 0) {
+                        " + "
+                    } else {
+                        ", "
+                    };
+                    let parts: Vec<String> = entries
+                        .iter()
+                        .map(|entry| {
+                            let mut part = entry.spec.clone();
+                            if entry.delay_ms > 0 {
+                                part.push_str(&format!(" @{}", entry.delay_ms));
+                            }
+                            if entry.hold_ms > 0 {
+                                part.push_str(&format!(" hold {}ms", entry.hold_ms));
+                            }
+                            part
+                        })
+                        .collect();
+                    format!("keys [{}]", parts.join(joiner))
                 }
             }
             Self::Type { text } => format!("type {} chars", text.chars().count()),
@@ -319,17 +680,9 @@ pub fn parse_actuate(args: &Value) -> GuiResult<ActuateAction> {
             y: arg_point(args, "y")?,
         }),
         "key" => {
-            let spec = args.get("keys").and_then(Value::as_str).ok_or_else(|| {
-                GuiError::bad_arguments("action \"key\" requires a string \"keys\" argument")
-            })?;
-            if spec.is_empty() || spec.chars().count() > MAX_KEY_SPEC_CHARS {
-                return Err(GuiError::bad_arguments(format!(
-                    "\"keys\" must be 1..={MAX_KEY_SPEC_CHARS} characters"
-                )));
-            }
+            let default_hold_ms = arg_hold_ms(args)?;
             Ok(ActuateAction::Key {
-                spec: spec.to_string(),
-                hold_ms: arg_hold_ms(args)?,
+                entries: parse_key_entries(args, default_hold_ms)?,
             })
         }
         "type" => {
@@ -577,11 +930,35 @@ fn actuate_schema() -> Map<String, Value> {
     );
     props.insert(
         "keys".to_string(),
-        json!({"type": "string", "description": "For key: a key spec like \"Return\", \"Escape\", \"ctrl+s\", \"alt+F4\"."}),
+        json!({
+            "description": "For key: a key spec like \"Return\", \"Escape\", \"ctrl+s\", \"alt+F4\" — or an array of 1..=4 chord entries played together inside the one call: each entry a spec string, or {\"keys\": spec, \"hold_ms\": ms, \"delay_ms\": ms} with its own hold (0..=5000) and start delay (0..=1000). Entries pressed at the same delay land in the same frame; duplicate keys across entries are refused. Every press and release happens inside the call, so a chord cannot outlive it.",
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_CHORD_KEYS,
+                    "items": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "keys": {"type": "string"},
+                                    "hold_ms": {"type": "integer", "minimum": 0, "maximum": MAX_KEY_HOLD_MS},
+                                    "delay_ms": {"type": "integer", "minimum": 0, "maximum": MAX_CHORD_DELAY_MS}
+                                },
+                                "required": ["keys"]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }),
     );
     props.insert(
         "hold_ms".to_string(),
-        json!({"type": "integer", "minimum": 0, "maximum": MAX_KEY_HOLD_MS, "description": "For key: milliseconds the key stays down between press and release (default 0 = a tap). Poll-based applications that sample key state per frame only ever see a hold; press and release are issued by the same call, so a hold cannot outlive it."}),
+        json!({"type": "integer", "minimum": 0, "maximum": MAX_KEY_HOLD_MS, "description": "For key: milliseconds the key stays down between press and release (default 0 = a tap); for a chord (array \"keys\") it is the default hold for entries that do not specify their own. Poll-based applications that sample key state per frame only ever see a hold; press and release are issued by the same call, so a hold cannot outlive it."}),
     );
     props.insert(
         "text".to_string(),
@@ -697,61 +1074,104 @@ mod x11 {
 
     type Conn = RustConnection;
 
-    /// Keysym values (X11 protocol constants) for the named keys
-    /// the `key`/`type` actions accept. ASCII printable keysyms
-    /// are the codepoints themselves; the table covers the named
-    /// specials. Keysym → keycode resolution runs through the
-    /// server's live keyboard mapping, so layout stays the
-    /// server's business, not Seahawk's.
-    fn named_keysym(name: &str) -> Option<u32> {
-        let keysym = match name {
-            "space" => 0x0020,
-            "tab" => 0xff09,
-            "return" | "enter" => 0xff0d,
-            "escape" | "esc" => 0xff1b,
-            "backspace" => 0xff08,
-            "delete" | "del" => 0xffff,
-            "insert" => 0xff63,
-            "home" => 0xff50,
-            "end" => 0xff57,
-            "pageup" | "page_up" => 0xff55,
-            "pagedown" | "page_down" => 0xff56,
-            "left" => 0xff51,
-            "up" => 0xff52,
-            "right" => 0xff53,
-            "down" => 0xff54,
-            "capslock" => 0xffe5,
-            "f1" => 0xffbe,
-            "f2" => 0xffbf,
-            "f3" => 0xffc0,
-            "f4" => 0xffc1,
-            "f5" => 0xffc2,
-            "f6" => 0xffc3,
-            "f7" => 0xffc4,
-            "f8" => 0xffc5,
-            "f9" => 0xffc6,
-            "f10" => 0xffc7,
-            "f11" => 0xffc8,
-            "f12" => 0xffc9,
-            _ => {
-                let mut chars = name.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) if c.is_ascii_graphic() => c as u32,
-                    _ => return None,
-                }
-            }
-        };
-        Some(keysym)
-    }
-
-    const KEYSYM_SHIFT_L: u32 = 0xffe1;
-    const KEYSYM_CONTROL_L: u32 = 0xffe3;
-    const KEYSYM_ALT_L: u32 = 0xffe9;
-    const KEYSYM_SUPER_L: u32 = 0xffeb;
-
     pub struct X11Backend {
         /// Display name override; None = `$DISPLAY`.
         pub display: Option<String>,
+    }
+
+    /// Resolves one key spec to the keycodes it presses, in
+    /// press order: modifiers first, then a shifted main key's
+    /// Shift, then the main key (release is the exact reverse)
+    /// — the wrap `press_keysym` has always given a spec. An
+    /// unresolvable spec fails here; for a chord, EVERY entry
+    /// is resolved before the first press, so a bad entry
+    /// refuses the call with zero input delivered (no partial
+    /// chords).
+    fn resolve_spec_codes(
+        keymap: &std::collections::HashMap<u32, (u8, bool)>,
+        spec: &str,
+    ) -> GuiResult<Vec<u8>> {
+        let parsed = parse_key_spec(spec)?;
+        let mut codes: Vec<u8> = Vec::new();
+        for (word, keysym) in &parsed.modifiers {
+            let code = keymap.get(keysym).map(|(code, _)| *code).ok_or_else(|| {
+                GuiError::failed(format!("modifier {word} is unmapped on this server"))
+            })?;
+            codes.push(code);
+        }
+        let (main_word, main_keysym) = &parsed.main;
+        let &(main_code, shifted) = keymap.get(main_keysym).ok_or_else(|| {
+            GuiError::failed(format!(
+                "key {main_word:?} is unmapped on this server's keyboard layout"
+            ))
+        })?;
+        if shifted && let Some((shift, _)) = keymap.get(&KEYSYM_SHIFT_L) {
+            codes.push(*shift);
+        }
+        codes.push(main_code);
+        Ok(codes)
+    }
+
+    /// The keys one chord execution currently has down, with
+    /// the release-all discipline the fail-safe rests on.
+    /// Every code is recorded BEFORE its press is issued — a
+    /// release for a key that never landed is a server no-op,
+    /// while a press that landed unrecorded would be a stuck
+    /// key — and `release_all` attempts every outstanding
+    /// release in reverse press order, then flushes. Drop runs
+    /// it too, so panic unwind is covered: there is no path
+    /// out of a chord that skips it while the process lives.
+    struct PressedKeys<'a> {
+        session: &'a Session,
+        codes: Vec<u8>,
+    }
+
+    impl<'a> PressedKeys<'a> {
+        fn new(session: &'a Session) -> Self {
+            Self {
+                session,
+                codes: Vec::new(),
+            }
+        }
+
+        fn press(&mut self, keycode: u8) -> GuiResult<()> {
+            self.codes.push(keycode);
+            self.session.fake_key(true, keycode)
+        }
+
+        fn release(&mut self, keycode: u8) -> GuiResult<()> {
+            let result = self.session.fake_key(false, keycode);
+            if let Some(position) = self.codes.iter().position(|&code| code == keycode) {
+                self.codes.remove(position);
+            }
+            result
+        }
+
+        fn release_all(&mut self) -> GuiResult<()> {
+            let mut outcome: GuiResult<()> = Ok(());
+            for &code in self.codes.iter().rev() {
+                if let Err(error) = self.session.fake_key(false, code)
+                    && outcome.is_ok()
+                {
+                    outcome = Err(error);
+                }
+            }
+            self.codes.clear();
+            let flushed = self
+                .session
+                .conn
+                .flush()
+                .map_err(|e| GuiError::failed(format!("flush after key chord: {e}")));
+            outcome.and(flushed)
+        }
+    }
+
+    impl Drop for PressedKeys<'_> {
+        fn drop(&mut self) {
+            if !self.codes.is_empty() {
+                let _ = self.release_all();
+            }
+        }
     }
 
     struct Session {
@@ -1102,62 +1522,95 @@ mod x11 {
             Ok(true)
         }
 
-        /// `ctrl+shift+s` style specs: modifiers first, one main
-        /// key last. Unresolvable keys are an argument failure,
-        /// reported before anything is pressed.
-        fn send_key_spec(
+        /// Executes a `key` action — a single entry or a
+        /// chord — as one planned timeline on this connection.
+        /// Every entry is resolved before the first press (see
+        /// `resolve_spec_codes`); the timeline is a pure value
+        /// (see `plan_timeline`); and from the first press
+        /// there is no exit that skips the release-all: the
+        /// guard attempts every outstanding release on success,
+        /// on error, and (via Drop) on panic unwind. A chord
+        /// therefore cannot strand a key, exactly as the 0.4.0
+        /// single hold could not; MAX_CHORD_DELAY_MS +
+        /// MAX_KEY_HOLD_MS bounds even a broker killed
+        /// mid-chord.
+        fn send_key_chord(
             &self,
             keymap: &std::collections::HashMap<u32, (u8, bool)>,
-            spec: &str,
-            hold_ms: u64,
+            entries: &[KeyEntry],
         ) -> GuiResult<()> {
-            let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
-            let (main, modifiers) = parts
-                .split_last()
-                .ok_or_else(|| GuiError::bad_arguments("empty key spec"))?;
-            let main_keysym = named_keysym(&main.to_lowercase()).ok_or_else(|| {
-                GuiError::bad_arguments(format!("unknown key name {main:?} in spec {spec:?}"))
-            })?;
-            let mut modifier_codes: Vec<u8> = Vec::new();
-            for modifier in modifiers {
-                let keysym = match modifier.to_lowercase().as_str() {
-                    "ctrl" | "control" => KEYSYM_CONTROL_L,
-                    "shift" => KEYSYM_SHIFT_L,
-                    "alt" | "mod1" => KEYSYM_ALT_L,
-                    "super" | "win" | "cmd" | "meta" => KEYSYM_SUPER_L,
-                    other => {
-                        return Err(GuiError::bad_arguments(format!(
-                            "unknown modifier {other:?} in key spec {spec:?}"
-                        )));
+            let mut resolved: Vec<ResolvedEntry> = Vec::with_capacity(entries.len());
+            for entry in entries {
+                resolved.push(ResolvedEntry {
+                    codes: resolve_spec_codes(keymap, &entry.spec)?,
+                    hold_ms: entry.hold_ms,
+                    delay_ms: entry.delay_ms,
+                });
+            }
+            // The authoritative duplicate check, on this
+            // server's real keycodes: the same keycode in two
+            // entries — directly, or through a shifted alias
+            // ("a" in one entry, "A" in another) — would
+            // corrupt press/release bookkeeping, so the chord
+            // is refused before any press. (The parse-time
+            // keysym check catches the common shapes earlier;
+            // duplicates within one entry keep the historical
+            // tolerance.)
+            let mut seen: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+            for (index, entry) in resolved.iter().enumerate() {
+                for code in &entry.codes {
+                    match seen.get(code) {
+                        Some(&other) if other != index => {
+                            return Err(GuiError::bad_arguments(format!(
+                                "key chord entries {other} and {index} resolve to the same \
+                                 keycode {code}: duplicate keys in one chord are refused"
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            seen.insert(*code, index);
+                        }
                     }
-                };
-                let code = keymap.get(&keysym).map(|(code, _)| *code).ok_or_else(|| {
-                    GuiError::failed(format!("modifier {modifier} is unmapped on this server"))
-                })?;
-                modifier_codes.push(code);
+                }
             }
-            if !keymap.contains_key(&main_keysym) {
-                return Err(GuiError::failed(format!(
-                    "key {main:?} is unmapped on this server's keyboard layout"
-                )));
-            }
-            for code in &modifier_codes {
-                self.fake_key(true, *code)?;
-            }
-            // The modifiers wrap the hold: they go down first
-            // and come up only after the main key is released,
-            // so a held chord reads as a held chord.
-            let pressed = self.press_keysym(keymap, main_keysym, hold_ms)?;
-            for code in modifier_codes.iter().rev() {
-                self.fake_key(false, *code)?;
-            }
-            self.conn
-                .flush()
-                .map_err(|e| GuiError::failed(format!("flush after key spec: {e}")))?;
-            if !pressed {
-                return Err(GuiError::failed(format!(
-                    "key {main:?} could not be pressed on this server"
-                )));
+            let timeline = plan_timeline(&resolved);
+            let mut guard = PressedKeys::new(self);
+            let outcome = self.execute_timeline(&timeline, &mut guard);
+            let release = guard.release_all();
+            outcome.and(release)
+        }
+
+        /// Walks the timeline: sleep to each distinct offset,
+        /// issue that offset's events, flush once — so every
+        /// press at one instant is queued before the flush and
+        /// a delay-0 chord lands inside a single frame interval
+        /// at the server. Any failure aborts the walk; the
+        /// caller's release-all covers whatever is down.
+        fn execute_timeline(
+            &self,
+            timeline: &[TimelineEvent],
+            guard: &mut PressedKeys<'_>,
+        ) -> GuiResult<()> {
+            let mut elapsed: u64 = 0;
+            let mut index = 0;
+            while index < timeline.len() {
+                let at = timeline[index].at_ms;
+                if at > elapsed {
+                    std::thread::sleep(Duration::from_millis(at - elapsed));
+                    elapsed = at;
+                }
+                while index < timeline.len() && timeline[index].at_ms == at {
+                    let event = timeline[index];
+                    if event.press {
+                        guard.press(event.keycode)?;
+                    } else {
+                        guard.release(event.keycode)?;
+                    }
+                    index += 1;
+                }
+                self.conn
+                    .flush()
+                    .map_err(|e| GuiError::failed(format!("flush during key chord: {e}")))?;
             }
             Ok(())
         }
@@ -1201,10 +1654,26 @@ mod x11 {
                         .map_err(|e| GuiError::failed(format!("flush after double_click: {e}")))?;
                     Ok(json!({"double_clicked": [x, y]}))
                 }
-                ActuateAction::Key { spec, hold_ms } => {
+                ActuateAction::Key { entries } => {
                     let keymap = self.keymap()?;
-                    self.send_key_spec(&keymap, spec, *hold_ms)?;
-                    Ok(json!({"key": spec, "hold_ms": hold_ms}))
+                    self.send_key_chord(&keymap, entries)?;
+                    if entries.len() == 1 {
+                        let entry = &entries[0];
+                        Ok(json!({"key": entry.spec, "hold_ms": entry.hold_ms}))
+                    } else {
+                        Ok(json!({
+                            "keys": entries
+                                .iter()
+                                .map(|entry| {
+                                    json!({
+                                        "keys": entry.spec,
+                                        "hold_ms": entry.hold_ms,
+                                        "delay_ms": entry.delay_ms,
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        }))
+                    }
                 }
                 ActuateAction::Type { text } => {
                     let keymap = self.keymap()?;
@@ -1558,8 +2027,11 @@ mod tests {
         assert_eq!(
             ok,
             ActuateAction::Key {
-                spec: "ctrl+s".to_string(),
-                hold_ms: 0
+                entries: vec![KeyEntry {
+                    spec: "ctrl+s".to_string(),
+                    hold_ms: 0,
+                    delay_ms: 0,
+                }]
             }
         );
         let click = parse_actuate(&json!({"action": "click", "x": 3, "y": 4})).unwrap();
@@ -1582,8 +2054,11 @@ mod tests {
         assert_eq!(
             held,
             ActuateAction::Key {
-                spec: "Right".to_string(),
-                hold_ms: 250
+                entries: vec![KeyEntry {
+                    spec: "Right".to_string(),
+                    hold_ms: 250,
+                    delay_ms: 0,
+                }]
             }
         );
         assert_eq!(held.describe(), "key Right hold 250ms");
@@ -1594,8 +2069,11 @@ mod tests {
         assert_eq!(
             at_cap,
             ActuateAction::Key {
-                spec: "a".to_string(),
-                hold_ms: MAX_KEY_HOLD_MS
+                entries: vec![KeyEntry {
+                    spec: "a".to_string(),
+                    hold_ms: MAX_KEY_HOLD_MS,
+                    delay_ms: 0,
+                }]
             }
         );
         // Over-cap, negative, fractional, and string holds are
@@ -1665,6 +2143,350 @@ mod tests {
             window_matches(&blender_app, &blender),
             "class equality must match"
         );
+    }
+
+    #[test]
+    fn key_spec_grammar_parses_modifiers_then_main() {
+        let parsed = parse_key_spec("ctrl+shift+s").unwrap();
+        assert_eq!(
+            parsed.modifiers,
+            vec![
+                ("ctrl".to_string(), KEYSYM_CONTROL_L),
+                ("shift".to_string(), KEYSYM_SHIFT_L),
+            ]
+        );
+        assert_eq!(parsed.main, ("s".to_string(), u32::from(b's')));
+        // Aliases resolve to the same keysyms.
+        let aliased = parse_key_spec("control+alt+F4").unwrap();
+        assert_eq!(aliased.modifiers[0].1, KEYSYM_CONTROL_L);
+        assert_eq!(aliased.modifiers[1].1, KEYSYM_ALT_L);
+        assert_eq!(aliased.main.1, 0xffc1);
+    }
+
+    #[test]
+    fn key_chord_array_of_strings_shares_the_top_level_hold() {
+        let chord = parse_actuate(&json!({
+            "action": "key",
+            "keys": ["Down", "w"],
+            "hold_ms": 2000,
+        }))
+        .unwrap();
+        assert_eq!(
+            chord,
+            ActuateAction::Key {
+                entries: vec![
+                    KeyEntry {
+                        spec: "Down".to_string(),
+                        hold_ms: 2000,
+                        delay_ms: 0,
+                    },
+                    KeyEntry {
+                        spec: "w".to_string(),
+                        hold_ms: 2000,
+                        delay_ms: 0,
+                    },
+                ]
+            }
+        );
+        assert_eq!(chord.describe(), "keys [Down hold 2000ms + w hold 2000ms]");
+    }
+
+    #[test]
+    fn key_chord_object_entries_carry_their_own_hold_and_delay() {
+        let chord = parse_actuate(&json!({
+            "action": "key",
+            "keys": [
+                {"keys": "Right", "hold_ms": 1200},
+                {"keys": "a", "delay_ms": 300, "hold_ms": 300},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            chord,
+            ActuateAction::Key {
+                entries: vec![
+                    KeyEntry {
+                        spec: "Right".to_string(),
+                        hold_ms: 1200,
+                        delay_ms: 0,
+                    },
+                    KeyEntry {
+                        spec: "a".to_string(),
+                        hold_ms: 300,
+                        delay_ms: 300,
+                    },
+                ]
+            }
+        );
+        assert_eq!(
+            chord.describe(),
+            "keys [Right hold 1200ms, a @300 hold 300ms]"
+        );
+        // An object entry without hold_ms inherits the
+        // top-level default; without delay_ms it starts at 0.
+        let inherited = parse_actuate(&json!({
+            "action": "key",
+            "keys": [{"keys": "Down"}],
+            "hold_ms": 750,
+        }))
+        .unwrap();
+        assert_eq!(
+            inherited,
+            ActuateAction::Key {
+                entries: vec![KeyEntry {
+                    spec: "Down".to_string(),
+                    hold_ms: 750,
+                    delay_ms: 0,
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn key_chord_single_entry_array_keeps_the_legacy_description() {
+        let held = parse_actuate(&json!({
+            "action": "key",
+            "keys": [{"keys": "Right", "hold_ms": 250}],
+        }))
+        .unwrap();
+        assert_eq!(held.describe(), "key Right hold 250ms");
+        let tapped = parse_actuate(&json!({"action": "key", "keys": ["Return"]})).unwrap();
+        assert_eq!(tapped.describe(), "key Return");
+    }
+
+    #[test]
+    fn key_chord_refuses_bad_shapes() {
+        for bad in [
+            json!({"action": "key", "keys": []}),
+            json!({"action": "key", "keys": ["a", "b", "c", "d", "e"]}),
+            json!({"action": "key", "keys": 42}),
+            json!({"action": "key", "keys": [42]}),
+            json!({"action": "key", "keys": [{"hold_ms": 100}]}),
+            json!({"action": "key", "keys": [{"keys": "a", "hold_ms": "100"}]}),
+            json!({"action": "key", "keys": [""]}),
+        ] {
+            match parse_actuate(&bad) {
+                Err(e) => assert_eq!(e.code, codes::BAD_ARGUMENTS, "{bad}"),
+                Ok(a) => panic!("bad chord accepted: {bad} -> {a:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn key_chord_refuses_out_of_bounds_entry_numbers() {
+        // Per-entry holds and delays are never clamped: the
+        // caller asked for a timing this surface will not
+        // perform.
+        for bad in [
+            json!({"action": "key", "keys": [{"keys": "a", "hold_ms": MAX_KEY_HOLD_MS + 1}]}),
+            json!({"action": "key", "keys": [{"keys": "a", "delay_ms": MAX_CHORD_DELAY_MS + 1}]}),
+            json!({"action": "key", "keys": [{"keys": "a", "hold_ms": -1}]}),
+            json!({"action": "key", "keys": [{"keys": "a", "delay_ms": -1}]}),
+            json!({"action": "key", "keys": [{"keys": "a", "delay_ms": 0.5}]}),
+        ] {
+            match parse_actuate(&bad) {
+                Err(e) => assert_eq!(e.code, codes::BAD_ARGUMENTS, "{bad}"),
+                Ok(a) => panic!("out-of-bounds chord accepted: {bad} -> {a:?}"),
+            }
+        }
+        // The caps themselves are accepted.
+        let at_caps = parse_actuate(&json!({
+            "action": "key",
+            "keys": [{"keys": "a", "hold_ms": MAX_KEY_HOLD_MS, "delay_ms": MAX_CHORD_DELAY_MS}],
+        }))
+        .unwrap();
+        assert_eq!(
+            at_caps,
+            ActuateAction::Key {
+                entries: vec![KeyEntry {
+                    spec: "a".to_string(),
+                    hold_ms: MAX_KEY_HOLD_MS,
+                    delay_ms: MAX_CHORD_DELAY_MS,
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn key_chord_refuses_duplicate_keys_across_entries() {
+        for bad in [
+            json!({"action": "key", "keys": ["a", "a"]}),
+            json!({"action": "key", "keys": ["ctrl+a", "a"]}),
+            json!({"action": "key", "keys": ["A", "shift+a"]}),
+            json!({"action": "key", "keys": ["Down", "ctrl+Down"]}),
+        ] {
+            match parse_actuate(&bad) {
+                Err(e) => assert_eq!(e.code, codes::BAD_ARGUMENTS, "{bad}"),
+                Ok(a) => panic!("duplicate chord accepted: {bad} -> {a:?}"),
+            }
+        }
+        // The same key twice inside ONE entry keeps the
+        // historical tolerance (it presses and releases as
+        // listed, exactly as the pre-chord surface did).
+        assert!(parse_actuate(&json!({"action": "key", "keys": "ctrl+control+s"})).is_ok());
+    }
+
+    #[test]
+    fn key_chord_refuses_unknown_names_at_parse_time() {
+        // The grill's reproduction case: a second independent
+        // key spelled into modifier position.
+        match parse_actuate(&json!({"action": "key", "keys": "Down+w"})) {
+            Err(e) => {
+                assert_eq!(e.code, codes::BAD_ARGUMENTS);
+                assert!(
+                    e.message.contains("unknown modifier \"down\""),
+                    "{}",
+                    e.message
+                );
+            }
+            Ok(a) => panic!("inexpressible chord accepted: {a:?}"),
+        }
+        match parse_actuate(&json!({"action": "key", "keys": ["ctrl+nosuchkey"]})) {
+            Err(e) => assert_eq!(e.code, codes::BAD_ARGUMENTS),
+            Ok(a) => panic!("unknown key accepted: {a:?}"),
+        }
+    }
+
+    #[test]
+    fn chord_timeline_single_entry_is_the_degenerate_case() {
+        let timeline = plan_timeline(&[ResolvedEntry {
+            codes: vec![116],
+            hold_ms: 2000,
+            delay_ms: 0,
+        }]);
+        assert_eq!(
+            timeline,
+            vec![
+                TimelineEvent {
+                    at_ms: 0,
+                    keycode: 116,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 2000,
+                    keycode: 116,
+                    press: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_timeline_two_entries_overlap_fully() {
+        let timeline = plan_timeline(&[
+            ResolvedEntry {
+                codes: vec![116],
+                hold_ms: 2000,
+                delay_ms: 0,
+            },
+            ResolvedEntry {
+                codes: vec![25],
+                hold_ms: 2000,
+                delay_ms: 0,
+            },
+        ]);
+        assert_eq!(
+            timeline,
+            vec![
+                TimelineEvent {
+                    at_ms: 0,
+                    keycode: 116,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 0,
+                    keycode: 25,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 2000,
+                    keycode: 116,
+                    press: false,
+                },
+                TimelineEvent {
+                    at_ms: 2000,
+                    keycode: 25,
+                    press: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_timeline_stagger_orders_events_and_reverses_releases() {
+        let timeline = plan_timeline(&[
+            ResolvedEntry {
+                codes: vec![37, 25],
+                hold_ms: 500,
+                delay_ms: 0,
+            },
+            ResolvedEntry {
+                codes: vec![38],
+                hold_ms: 300,
+                delay_ms: 300,
+            },
+        ]);
+        assert_eq!(
+            timeline,
+            vec![
+                TimelineEvent {
+                    at_ms: 0,
+                    keycode: 37,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 0,
+                    keycode: 25,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 300,
+                    keycode: 38,
+                    press: true,
+                },
+                TimelineEvent {
+                    at_ms: 500,
+                    keycode: 25,
+                    press: false,
+                },
+                TimelineEvent {
+                    at_ms: 500,
+                    keycode: 37,
+                    press: false,
+                },
+                TimelineEvent {
+                    at_ms: 600,
+                    keycode: 38,
+                    press: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_timeline_tap_press_precedes_its_release() {
+        let timeline = plan_timeline(&[ResolvedEntry {
+            codes: vec![30],
+            hold_ms: 0,
+            delay_ms: 0,
+        }]);
+        assert_eq!(timeline.len(), 2);
+        assert!(timeline[0].press && !timeline[1].press);
+        assert_eq!(timeline[0].at_ms, timeline[1].at_ms);
+    }
+
+    #[test]
+    fn chord_timeline_span_is_the_max_not_the_sum() {
+        let entries: Vec<ResolvedEntry> = (0..MAX_CHORD_KEYS)
+            .map(|_| ResolvedEntry {
+                codes: vec![30],
+                hold_ms: MAX_KEY_HOLD_MS,
+                delay_ms: MAX_CHORD_DELAY_MS,
+            })
+            .collect();
+        let timeline = plan_timeline(&entries);
+        let span = timeline.iter().map(|event| event.at_ms).max().unwrap();
+        assert_eq!(span, MAX_CHORD_DELAY_MS + MAX_KEY_HOLD_MS);
     }
 
     struct FakeBackend {
