@@ -53,6 +53,12 @@ pub mod codes {
     /// window that resolves now is a different one (or the pin
     /// no longer resolves) — never a silent re-match by title.
     pub const GUI_WINDOW_MISMATCH: &str = "seahawk_gui_window_mismatch";
+    /// Stale-frame cure (2026-12-24): a freshness-demanding observe
+    /// (`require_fresh` / `must_differ_from`) polled until its
+    /// bounded deadline and the screen never changed — the target
+    /// app is not presenting new frames. The frozen frame is NOT
+    /// served as if current; the caller decides how to proceed.
+    pub const STALE_FRAME: &str = "seahawk_stale_frame";
     /// Wiring (D-230): no configured tooling route can serve a
     /// `code.feedback` check (server unconfigured, unspawned, or
     /// the language unpinned) — feedback reports unavailable,

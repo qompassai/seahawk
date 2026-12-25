@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -244,6 +244,10 @@ pub struct SeahawkServer {
     downstream: Arc<Downstream>,
     oplog: Arc<OpLog>,
     gui: Arc<Gui>,
+    /// Stale-frame cure: the per-app capture freshness ledger.
+    /// Every served capture registers here; freshness-demanding
+    /// observes consult it for their baseline.
+    freshness: Arc<crate::freshness::CaptureLedger>,
     vision: Arc<VisionState>,
     /// Lowercased GUI tool name → (registered app, is_actuate).
     /// Built once from policy at startup; registrations cannot
@@ -344,6 +348,7 @@ impl SeahawkServer {
             godot,
             floor,
             gui: Arc::new(Gui::x11()),
+            freshness: Arc::new(crate::freshness::CaptureLedger::new()),
             vision: Arc::new(VisionState {
                 frames: Mutex::new(FrameStore::new()),
                 grounder,
@@ -448,6 +453,18 @@ impl SeahawkServer {
         observe_props.insert(
             "app".to_string(),
             json!({"type": "string", "description": "Registered app name (see seahawk_status gui_apps, e.g. \"blender\"); unregistered refused seahawk_unknown_tool."}),
+        );
+        observe_props.insert(
+            "require_fresh".to_string(),
+            json!({"type": "boolean", "description": "Freshness demand: poll captures until the frame differs from the last frame the broker served for this app, or fail seahawk_stale_frame at the fresh_deadline_ms deadline. The result always carries freshness evidence (capture sequence, timestamp, repeat linkage)."}),
+        );
+        observe_props.insert(
+            "must_differ_from".to_string(),
+            json!({"type": "string", "description": "Freshness demand: like require_fresh, but the served frame must differ from this digest."}),
+        );
+        observe_props.insert(
+            "fresh_deadline_ms".to_string(),
+            json!({"type": "integer", "description": "Bound for a freshness demand, 0..=10000 ms (default 2000)."}),
         );
         let mut observe_schema = Map::new();
         observe_schema.insert("type".to_string(), json!("object"));
@@ -2323,6 +2340,41 @@ impl SeahawkServer {
         }
     }
 
+    /// One S4 observe under a freshness demand (stale-frame cure):
+    /// captures until the served frame's digest satisfies the
+    /// demand or the deadline passes, then fails with
+    /// `seahawk_stale_frame`. Frame-less outcomes (windows/state)
+    /// carry nothing freshness can judge and are served as-is.
+    async fn observe_fresh(
+        &self,
+        app: &GuiApp,
+        args: &Value,
+        req: &crate::freshness::FreshnessRequest,
+    ) -> Result<(ObserveOutcome, Option<crate::freshness::FreshnessReport>), GuiError> {
+        let deadline = Instant::now() + Duration::from_millis(req.deadline_ms);
+        loop {
+            let gui = self.gui.clone();
+            let capture_app = app.clone();
+            let backend_args = args.clone();
+            let outcome =
+                tokio::task::spawn_blocking(move || gui.observe(&capture_app, &backend_args))
+                    .await
+                    .map_err(|j| GuiError::failed(format!("observe task failed: {j}")))??;
+            let Some(frame) = &outcome.frame else {
+                return Ok((outcome, None));
+            };
+            let digest = frame.digest();
+            let report = self.freshness.register(&app.name, &digest);
+            if req.satisfied_by(&digest) {
+                return Ok((outcome, Some(report)));
+            }
+            if Instant::now() >= deadline {
+                return Err(req.stale_error(&app.name, &digest));
+            }
+            tokio::time::sleep(Duration::from_millis(crate::freshness::FRESH_POLL_MS)).await;
+        }
+    }
+
     /// One call to a registered GUI application (S4). The class
     /// gate is decide(), exactly as for brokered tools: observe is
     /// read (agent token suffices — the guard already checked it),
@@ -2379,25 +2431,72 @@ impl SeahawkServer {
         let app = app.clone();
         let backend_args = arguments.clone();
         let started = Instant::now();
-        let joined = tokio::task::spawn_blocking(move || {
-            if actuate {
-                gui.actuate(&app, &backend_args).map(GuiOutcome::Actuated)
-            } else {
-                gui.observe(&app, &backend_args).map(GuiOutcome::Observed)
+        // Stale-frame cure: a freshness demand applies to observe
+        // calls only. Actuate ignores the freshness arguments; its
+        // pre/post frames register in the ledger below, which is
+        // the evidence its callers (and later observes) build on.
+        let mut freq = if actuate {
+            None
+        } else {
+            match crate::freshness::FreshnessRequest::parse(&arguments) {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.error_logged(
+                        &tool_name,
+                        Some(class.as_str()),
+                        &arguments,
+                        Some(elapsed_ms(started)),
+                        &e,
+                    );
+                }
             }
-        })
-        .await;
+        };
+        if let Some(req) = &mut freq {
+            let baseline = self.freshness.last_digest(&app.name);
+            req.resolve_baseline(baseline);
+        }
+        let mut freshness_report: Option<crate::freshness::FreshnessReport> = None;
+        let joined = if let (false, Some(req)) = (actuate, &freq) {
+            match self.observe_fresh(&app, &arguments, req).await {
+                Ok((outcome, report)) => {
+                    freshness_report = report;
+                    Ok(Ok(GuiOutcome::Observed(outcome)))
+                }
+                Err(e) => Ok(Err(e)),
+            }
+        } else {
+            tokio::task::spawn_blocking(move || {
+                if actuate {
+                    gui.actuate(&app, &backend_args).map(GuiOutcome::Actuated)
+                } else {
+                    gui.observe(&app, &backend_args).map(GuiOutcome::Observed)
+                }
+            })
+            .await
+        };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match joined {
             Ok(Ok(GuiOutcome::Observed(outcome))) => {
                 let ObserveOutcome {
                     frame,
-                    payload,
+                    mut payload,
                     target,
                 } = outcome;
                 let (log_extra, result) = match frame {
                     Some(frame) => {
                         use base64::Engine as _;
+                        // Stale-frame cure: register the served
+                        // frame (a freshness-demanding call already
+                        // registered its own) and attach the
+                        // freshness evidence to the payload, so a
+                        // repeat is visible as a repeat.
+                        let report = match freshness_report {
+                            Some(r) => r,
+                            None => self.freshness.register(&app_name_owned, &frame.digest()),
+                        };
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("freshness".to_string(), report.to_json());
+                        }
                         let extra = LogExtra {
                             frame_sha256: Some(frame.digest()),
                             frame_width: Some(frame.width),
@@ -2451,6 +2550,14 @@ impl SeahawkServer {
                     target,
                     detail,
                 } = outcome;
+                // Stale-frame cure: actuation frames register too,
+                // so a later observe's freshness baseline and
+                // repeat linkage cover the whole session.
+                self.freshness.register(&app_name_owned, &pre.digest());
+                if let Some(post_frame) = &post {
+                    self.freshness
+                        .register(&app_name_owned, &post_frame.digest());
+                }
                 let mut payload = detail;
                 if let Some(object) = payload.as_object_mut() {
                     object.insert("app".to_string(), json!(app_name_owned));
@@ -2962,9 +3069,65 @@ impl SeahawkServer {
         if let Err(result) = self.gate(VISION_OBSERVE, &app, false, &args, &None) {
             return result;
         }
-        let gui = self.gui.clone();
-        let capture_app = app.clone();
-        let joined = tokio::task::spawn_blocking(move || gui.capture(&capture_app)).await;
+        // Stale-frame cure: parse any freshness demand before the
+        // first capture. A bare require_fresh compares against the
+        // last digest the broker served for this app.
+        let mut freq = match crate::freshness::FreshnessRequest::parse(&args) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.error_logged(
+                    VISION_OBSERVE,
+                    Some("read"),
+                    &args,
+                    Some(elapsed_ms(started)),
+                    &e,
+                );
+            }
+        };
+        if let Some(req) = &mut freq {
+            let baseline = self.freshness.last_digest(&app.name);
+            req.resolve_baseline(baseline);
+        }
+        let deadline = freq
+            .as_ref()
+            .map(|r| started + Duration::from_millis(r.deadline_ms));
+        // Capture loop: without a freshness demand this is exactly
+        // one capture, as before. With one, captures poll until the
+        // digest satisfies the demand or the deadline passes, and
+        // the call fails loudly (seahawk_stale_frame) rather than
+        // serving a repeat of the previously served frame. Every
+        // capture registers in the freshness ledger; only the
+        // served capture reaches the frame store.
+        let (joined, report) = loop {
+            let gui = self.gui.clone();
+            let capture_app = app.clone();
+            let joined = tokio::task::spawn_blocking(move || gui.capture(&capture_app)).await;
+            let digest = match &joined {
+                Ok(Ok(capture)) => Some(capture.frame.digest()),
+                _ => None,
+            };
+            let Some(digest) = digest else {
+                break (joined, None);
+            };
+            let report = self.freshness.register(&app.name, &digest);
+            match (&freq, deadline) {
+                (Some(req), Some(dl)) if !req.satisfied_by(&digest) => {
+                    if Instant::now() < dl {
+                        tokio::time::sleep(Duration::from_millis(crate::freshness::FRESH_POLL_MS))
+                            .await;
+                        continue;
+                    }
+                    return self.error_logged(
+                        VISION_OBSERVE,
+                        Some("read"),
+                        &args,
+                        Some(elapsed_ms(started)),
+                        &req.stale_error(&app.name, &digest),
+                    );
+                }
+                _ => break (joined, Some(report)),
+            }
+        };
         match joined {
             Ok(Ok(capture)) => {
                 let sha = self.store_capture(&app, &capture);
@@ -2976,6 +3139,7 @@ impl SeahawkServer {
                 let payload = json!({
                     "app": app.name,
                     "frame_sha256": sha,
+                    "freshness": report.map(|r| r.to_json()),
                     "width": capture.frame.width,
                     "height": capture.frame.height,
                     "window_id": capture.window.id,

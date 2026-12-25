@@ -13,9 +13,9 @@
         "zenodoCommunity": "https://zenodo.org/communities/qompassai"
       },
       "ai.qompass/seahawk/generated-from": {
-        "date": "2026-12-23",
-        "generator": "gunsmith 0.15.0",
-        "sourceCommit": "fad17c0"
+        "date": "2026-12-24",
+        "generator": "gunsmith 0.16.0",
+        "sourceCommit": "c0d9532"
       }
     }
   },
@@ -36,6 +36,6 @@
     "url": "https://github.com/qompassai/seahawk"
   },
   "title": "Seahawk",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "websiteUrl": "https://qompass.ai/solutions/seahawk/"
 }

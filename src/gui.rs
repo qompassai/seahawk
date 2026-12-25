@@ -900,6 +900,27 @@ fn observe_schema() -> Map<String, Value> {
             "description": "screenshot (default): PNG of the app's window region. windows: the app's window list. state: focus state."
         }),
     );
+    props.insert(
+        "require_fresh".to_string(),
+        json!({
+            "type": "boolean",
+            "description": "Freshness demand (screenshot only): poll captures until the frame differs from the last frame the broker served for this app, or fail seahawk_stale_frame at the fresh_deadline_ms deadline. Use after an actuation when a repeated frame would be mistaken for current state."
+        }),
+    );
+    props.insert(
+        "must_differ_from".to_string(),
+        json!({
+            "type": "string",
+            "description": "Freshness demand (screenshot only): like require_fresh, but the served frame must differ from this digest."
+        }),
+    );
+    props.insert(
+        "fresh_deadline_ms".to_string(),
+        json!({
+            "type": "integer",
+            "description": "Bound for a freshness demand, 0..=10000 ms (default 2000)."
+        }),
+    );
     let mut schema = Map::new();
     schema.insert("type".to_string(), json!("object"));
     schema.insert("properties".to_string(), Value::Object(props));

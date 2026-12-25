@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Stale-frame cure on the GUI observe surface (0.6.0): every
+  served capture now carries freshness evidence — a broker
+  capture sequence, a wall timestamp, and repeat linkage
+  (`repeat_of_previous`, `first_seen_seq`, `same_digest_served`)
+  from a per-app freshness ledger (`freshness` module) that also
+  registers actuation pre/post frames. Observes gain an opt-in
+  freshness demand: `require_fresh` (differ from the last frame
+  the broker served for the app) or `must_differ_from` (differ
+  from a named digest), with a bounded `fresh_deadline_ms`
+  (0..=10000, default 2000). A demanded observe polls captures
+  until the digest changes; if the screen never changes inside
+  the window it fails loudly with `seahawk_stale_frame` instead
+  of serving the frozen frame as if current. Investigation
+  (counter-client reproduction, 500 observes, zero digest
+  regressions) showed the broker never re-served a captured
+  frame — the hazard was a target app that stops presenting
+  (paused under an overlay) leaving a frozen screen
+  indistinguishable from a live one; the evidence and the loud
+  failure close that gap. Plain observes are unchanged apart
+  from the added evidence fields.
+
+
 - Multi-key chords on the GUI actuate surface (0.5.0): the `key`
   action's `keys` argument also accepts an array of 1..=4 entries
   — spec strings, or {"keys": spec, "hold_ms": ms, "delay_ms": ms}
