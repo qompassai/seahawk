@@ -32,7 +32,7 @@ use crate::downstream::Downstream;
 use crate::floor::GuiFloorAdapter;
 use crate::godot::GodotAdapter;
 use crate::gui::WindowInfo;
-use crate::gui::{ActuateOutcome, Capture, Frame, Gui, GuiError, ObserveOutcome};
+use crate::gui::{ActuateOutcome, Capture, Frame, Gui, GuiError, ObserveOutcome, SequenceOutcome};
 use crate::model::{GuiApp, Surface, ToolClass, ToolRecord};
 use crate::oplog::{LogExtra, OpLog};
 use crate::policy::{self, Decision, ToolKnowledge, codes, token_matches};
@@ -252,7 +252,7 @@ pub struct SeahawkServer {
     /// Lowercased GUI tool name → (registered app, is_actuate).
     /// Built once from policy at startup; registrations cannot
     /// change under a running server.
-    gui_targets: Arc<std::collections::HashMap<String, (GuiApp, bool)>>,
+    gui_targets: Arc<std::collections::HashMap<String, (GuiApp, GuiToolKind)>>,
     /// The Blender stroke provider's downstream client, when a
     /// `[blender]` section is configured (DESIGN §1).
     blender: Option<Arc<BlenderClient>>,
@@ -283,8 +283,9 @@ impl SeahawkServer {
     pub fn new(config: Arc<Config>, downstream: Arc<Downstream>, oplog: Arc<OpLog>) -> Self {
         let mut gui_targets = std::collections::HashMap::new();
         for app in &config.gui_apps {
-            gui_targets.insert(app.observe_tool(), (app.clone(), false));
-            gui_targets.insert(app.actuate_tool(), (app.clone(), true));
+            gui_targets.insert(app.observe_tool(), (app.clone(), GuiToolKind::Observe));
+            gui_targets.insert(app.actuate_tool(), (app.clone(), GuiToolKind::Actuate));
+            gui_targets.insert(app.sequence_tool(), (app.clone(), GuiToolKind::Sequence));
         }
         let grounder = match config.vision.route {
             VisionRoute::Ollama => Some(Arc::new(spawn_grounder_worker(
@@ -2378,20 +2379,24 @@ impl SeahawkServer {
     /// One call to a registered GUI application (S4). The class
     /// gate is decide(), exactly as for brokered tools: observe is
     /// read (agent token suffices — the guard already checked it),
-    /// actuate runs the actuate two-key rule. Backend work is
-    /// blocking X11 I/O and runs on `spawn_blocking`.
+    /// actuate and sequence run the actuate two-key rule. Backend
+    /// work is blocking X11 I/O and runs on `spawn_blocking`.
     async fn gui_call(
         &self,
         app: &GuiApp,
-        actuate: bool,
+        kind: GuiToolKind,
         arguments: Value,
         operator_token: Option<String>,
     ) -> CallToolResult {
-        let tool_name = if actuate {
-            app.actuate_tool()
-        } else {
-            app.observe_tool()
+        let tool_name = match kind {
+            GuiToolKind::Observe => app.observe_tool(),
+            GuiToolKind::Actuate => app.actuate_tool(),
+            GuiToolKind::Sequence => app.sequence_tool(),
         };
+        // Actuate-class covers both actuate and sequence: the
+        // two-key rule (policy enablement + operator token)
+        // governs any call that delivers input.
+        let actuate = kind != GuiToolKind::Observe;
         let (toolset, short_name) = crate::model::split_name(&tool_name);
         let class = if actuate {
             ToolClass::Actuate
@@ -2432,9 +2437,10 @@ impl SeahawkServer {
         let backend_args = arguments.clone();
         let started = Instant::now();
         // Stale-frame cure: a freshness demand applies to observe
-        // calls only. Actuate ignores the freshness arguments; its
-        // pre/post frames register in the ledger below, which is
-        // the evidence its callers (and later observes) build on.
+        // calls only. Actuate and sequence ignore the freshness
+        // arguments; their frames (pre/post, and for a sequence
+        // every checkpoint) register in the ledger below, which
+        // is the evidence its callers (and later observes) build on.
         let mut freq = if actuate {
             None
         } else {
@@ -2465,12 +2471,12 @@ impl SeahawkServer {
                 Err(e) => Ok(Err(e)),
             }
         } else {
-            tokio::task::spawn_blocking(move || {
-                if actuate {
-                    gui.actuate(&app, &backend_args).map(GuiOutcome::Actuated)
-                } else {
-                    gui.observe(&app, &backend_args).map(GuiOutcome::Observed)
+            tokio::task::spawn_blocking(move || match kind {
+                GuiToolKind::Actuate => gui.actuate(&app, &backend_args).map(GuiOutcome::Actuated),
+                GuiToolKind::Sequence => {
+                    gui.sequence(&app, &backend_args).map(GuiOutcome::Sequenced)
                 }
+                GuiToolKind::Observe => gui.observe(&app, &backend_args).map(GuiOutcome::Observed),
             })
             .await
         };
@@ -2575,6 +2581,70 @@ impl SeahawkServer {
                     if let Some(post_report) = post_report {
                         object.insert("post_freshness".to_string(), post_report.to_json());
                     }
+                    if post.is_none() {
+                        object.insert("post_screenshot_failed".to_string(), json!(true));
+                    }
+                }
+                self.oplog.record_with(
+                    &tool_name,
+                    Some(class.as_str()),
+                    Some(&arguments),
+                    "ok",
+                    Some(elapsed_ms),
+                    None,
+                    LogExtra {
+                        pre_sha256: Some(pre.digest()),
+                        post_sha256: post.as_ref().map(Frame::digest),
+                        target: Some(target),
+                        ..Default::default()
+                    },
+                );
+                json_result(&payload)
+            }
+            Ok(Ok(GuiOutcome::Sequenced(outcome))) => {
+                let SequenceOutcome {
+                    pre,
+                    post,
+                    target,
+                    mut detail,
+                    checkpoints,
+                } = outcome;
+                // Freshness: the bracketing frames and every
+                // checkpoint frame register in order, so the
+                // ledger covers the checkpoints exactly as it
+                // covers any served capture — a repeated
+                // checkpoint frame is visible as a repeat, with
+                // its evidence attached to its report entry.
+                self.freshness.register(&app_name_owned, &pre.digest());
+                let mut checkpoint_reports: Vec<Option<crate::freshness::FreshnessReport>> =
+                    Vec::with_capacity(checkpoints.len());
+                for checkpoint in &checkpoints {
+                    checkpoint_reports.push(
+                        checkpoint
+                            .frame
+                            .as_ref()
+                            .map(|frame| self.freshness.register(&app_name_owned, &frame.digest())),
+                    );
+                }
+                if let Some(post_frame) = &post {
+                    self.freshness
+                        .register(&app_name_owned, &post_frame.digest());
+                }
+                if let Some(entries) = detail.get_mut("checkpoints").and_then(Value::as_array_mut) {
+                    for (entry, report) in entries.iter_mut().zip(checkpoint_reports.iter()) {
+                        if let (Some(entry), Some(report)) = (entry.as_object_mut(), report) {
+                            entry.insert("freshness".to_string(), report.to_json());
+                        }
+                    }
+                }
+                let mut payload = detail;
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("app".to_string(), json!(app_name_owned));
+                    object.insert("pre_sha256".to_string(), json!(pre.digest()));
+                    object.insert(
+                        "post_sha256".to_string(),
+                        json!(post.as_ref().map(Frame::digest)),
+                    );
                     if post.is_none() {
                         object.insert("post_screenshot_failed".to_string(), json!(true));
                     }
@@ -4823,6 +4893,17 @@ fn parse_agent_answer(args: &Value) -> Option<Result<AgentAnswer, GuiError>> {
 enum GuiOutcome {
     Observed(ObserveOutcome),
     Actuated(ActuateOutcome),
+    Sequenced(SequenceOutcome),
+}
+
+/// Which per-app GUI tool a name denotes. The class gate and
+/// the backend verb both follow from it: observe is read;
+/// actuate and sequence are actuate-class.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuiToolKind {
+    Observe,
+    Actuate,
+    Sequence,
 }
 
 /// Converts Epic's CallToolResult-shaped JSON into an rmcp result,
@@ -5421,19 +5502,17 @@ impl ServerHandler for SeahawkServer {
         // names are Seahawk's own (policy-built), matched
         // case-insensitively so a case variant hits the same
         // decide() gate as the canonical name.
-        if let Some((app, actuate)) = self
+        if let Some((app, kind)) = self
             .gui_targets
             .get(&name.to_lowercase())
-            .map(|(app, actuate)| (app.clone(), *actuate))
+            .map(|(app, kind)| (app.clone(), *kind))
         {
             let operator_token = context
                 .meta
                 .get(META_OPERATOR_TOKEN)
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let result = self
-                .gui_call(&app, actuate, arguments, operator_token)
-                .await;
+            let result = self.gui_call(&app, kind, arguments, operator_token).await;
             return Ok(result.into());
         }
         // S5 vision tools: broker-level names in the same `gui.`
@@ -5702,6 +5781,7 @@ mod tests {
             ("code.feedback", Some(Pack::Feedback)),
             ("gui.blender.observe", Some(Pack::Gui)),
             ("gui.blender.actuate", Some(Pack::Gui)),
+            ("gui.blender.sequence", Some(Pack::Gui)),
             (
                 "EditorToolset.EditorAppToolset.GetSelectedActors",
                 Some(Pack::Broker),

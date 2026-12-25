@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Timed input sequences on the GUI surface (0.8.0): each
+  registered application gains a third tool,
+  `gui.<app>.sequence` (actuate class, same two-key rule as
+  actuate). The caller submits a whole input timeline once —
+  key down/up events at millisecond offsets, holds, chords —
+  plus digest checkpoints at chosen offsets; the broker
+  validates it in full before any input (bounds: 8192
+  expanded events, 600000 ms span, 128 checkpoints; offsets
+  non-decreasing; a press/release state machine refuses a
+  double-down or an unmatched up), then executes it
+  server-side on a monotonic deadline schedule — every event
+  group anchored to the run's start instant, never to the
+  previous group's completion, so capture and issue time
+  cannot drift the cadence. Checkpoints screenshot the
+  window at their offset (after that offset's events) and
+  register in the freshness ledger in order, so a repeated
+  checkpoint frame is visible as a repeat. The result is a
+  completion report: events issued, measured scheduling
+  error (max late/early, mean absolute), per-checkpoint
+  digests with freshness evidence, and any keys released at
+  the end (trailing downs are released by the executor's
+  guard and named, never left down). A spec that is a single
+  modifier word names that modifier key itself, so a dash
+  (shift held across a tap) is expressible — the chord
+  grammar cannot express it. The gap this closes: a
+  playthrough driving a real-time game one broker command at
+  a time cannot hit few-tick input windows or boss press
+  budgets (Yusha parity run 2: 368 commands, capped in scene
+  2 of ~26, no build defect — the channel was the limit).
+  Existing observe/actuate surfaces are unchanged.
+
 - Pool/swallow cure on the GUI actuate surface (0.7.0): a
   keyboard actuation is now bracketed by delivery verification.
   After requesting input focus for the target window, the

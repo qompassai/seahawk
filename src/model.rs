@@ -137,6 +137,13 @@ impl GuiApp {
     pub fn actuate_tool(&self) -> String {
         format!("gui.{}.actuate", self.name)
     }
+
+    /// The timed-sequence (actuate-class) tool name for this
+    /// app: server-side execution of a submitted input
+    /// timeline (see the `sequence` module).
+    pub fn sequence_tool(&self) -> String {
+        format!("gui.{}.sequence", self.name)
+    }
 }
 
 /// The S0 class table: qualified tool name → class, compiled in from
@@ -591,6 +598,7 @@ mod tests {
         };
         assert_eq!(app.observe_tool(), "gui.blender.observe");
         assert_eq!(app.actuate_tool(), "gui.blender.actuate");
+        assert_eq!(app.sequence_tool(), "gui.blender.sequence");
     }
 
     #[test]

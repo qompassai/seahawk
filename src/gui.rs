@@ -239,7 +239,7 @@ fn named_keysym(name: &str) -> Option<u32> {
     Some(keysym)
 }
 
-const KEYSYM_SHIFT_L: u32 = 0xffe1;
+pub(crate) const KEYSYM_SHIFT_L: u32 = 0xffe1;
 const KEYSYM_CONTROL_L: u32 = 0xffe3;
 const KEYSYM_ALT_L: u32 = 0xffe9;
 const KEYSYM_SUPER_L: u32 = 0xffeb;
@@ -248,7 +248,7 @@ const KEYSYM_SUPER_L: u32 = 0xffeb;
 /// closed: anything else in modifier position is an argument
 /// failure — this is what refuses a second independent key
 /// spelled into modifier position (e.g. `Down+w`).
-fn modifier_keysym(name: &str) -> Option<u32> {
+pub(crate) fn modifier_keysym(name: &str) -> Option<u32> {
     match name {
         "ctrl" | "control" => Some(KEYSYM_CONTROL_L),
         "shift" => Some(KEYSYM_SHIFT_L),
@@ -264,16 +264,16 @@ fn modifier_keysym(name: &str) -> Option<u32> {
 /// state; resolving keysyms to this server's keycodes is the
 /// X11 backend's step.
 #[derive(Clone, Debug, PartialEq)]
-struct ParsedSpec {
-    modifiers: Vec<(String, u32)>,
-    main: (String, u32),
+pub(crate) struct ParsedSpec {
+    pub(crate) modifiers: Vec<(String, u32)>,
+    pub(crate) main: (String, u32),
 }
 
 /// Parses one key spec. Unknown key names and unknown
 /// modifiers are argument failures, raised here — at parse
 /// time, before any backend is touched — with the same codes
 /// the backend raised them with when the grammar lived there.
-fn parse_key_spec(spec: &str) -> GuiResult<ParsedSpec> {
+pub(crate) fn parse_key_spec(spec: &str) -> GuiResult<ParsedSpec> {
     let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
     let (main, modifiers) = parts
         .split_last()
@@ -794,6 +794,34 @@ pub struct ActuateOutcome {
     pub detail: Value,
 }
 
+/// What one sequence checkpoint produced: the captured frame,
+/// or the capture error that stands in its place (a failed
+/// checkpoint never aborts the run — see the `sequence`
+/// module). The server registers each present frame in the
+/// freshness ledger, in order, between the bracketing frames.
+#[derive(Debug)]
+pub struct CheckpointOutcome {
+    pub label: Option<String>,
+    pub at_ms: u64,
+    pub captured_at_ms: Option<u64>,
+    pub frame: Option<Frame>,
+    pub error: Option<String>,
+}
+
+/// What a sequence call produced: the bracketing frames, the
+/// checkpoint frames, and the completion report as the detail
+/// payload. An aborted run still returns an outcome — the
+/// input that landed is a fact the op log must hold, and the
+/// detail payload names the abort.
+#[derive(Debug)]
+pub struct SequenceOutcome {
+    pub pre: Frame,
+    pub post: Option<Frame>,
+    pub target: String,
+    pub detail: Value,
+    pub checkpoints: Vec<CheckpointOutcome>,
+}
+
 // ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
@@ -813,6 +841,20 @@ pub struct Capture {
 pub trait GuiBackend: Send + Sync {
     fn observe(&self, app: &GuiApp, kind: ObserveKind) -> GuiResult<ObserveOutcome>;
     fn actuate(&self, app: &GuiApp, action: &ActuateAction) -> GuiResult<ActuateOutcome>;
+
+    /// Executes one validated timed sequence (see the
+    /// `sequence` module). Backends that cannot run sequences
+    /// fail unavailable; the X11 backend implements it.
+    fn sequence(
+        &self,
+        app: &GuiApp,
+        plan: &crate::sequence::SequenceSpec,
+    ) -> GuiResult<SequenceOutcome> {
+        let _ = (app, plan);
+        Err(GuiError::unavailable(
+            "this GUI backend cannot run timed sequences",
+        ))
+    }
 
     /// The geometry of the display this backend drives (S5).
     /// Backends that cannot report it fail unavailable.
@@ -886,6 +928,14 @@ impl Gui {
     pub fn actuate(&self, app: &GuiApp, args: &Value) -> GuiResult<ActuateOutcome> {
         let action = parse_actuate(args)?;
         self.backend.actuate(app, &action)
+    }
+
+    /// One timed sequence: the arguments parse and validate
+    /// in full (the `sequence` module) before the backend is
+    /// touched, so a refused timeline delivers zero input.
+    pub fn sequence(&self, app: &GuiApp, args: &Value) -> GuiResult<SequenceOutcome> {
+        let plan = crate::sequence::parse_sequence(args)?;
+        self.backend.sequence(app, &plan)
     }
 
     /// S5: one capture (frame + window + display geometry).
@@ -1018,7 +1068,51 @@ fn actuate_schema() -> Map<String, Value> {
     schema
 }
 
-/// The two tools one registration contributes.
+fn sequence_schema() -> Map<String, Value> {
+    let mut props = Map::new();
+    props.insert(
+        "events".to_string(),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": crate::sequence::MAX_SEQ_EVENTS,
+            "description": "The input timeline, in non-decreasing at_ms order. Each entry: {at_ms, key, action: \"down\"|\"up\"} or {at_ms, key, hold_ms} (press at at_ms, release at at_ms + hold_ms). \"key\" is a key spec (\"right\", \"shift+a\"); a spec that is a single modifier word (\"shift\") names that modifier key itself, so it can be held across other events. Bounds: at_ms and hold_ms within 0..=600000, expanded events at most 8192. A key cannot go down while down, nor up while up; keys still down at the end are released and named in the report.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "at_ms": {"type": "integer", "minimum": 0, "maximum": crate::sequence::MAX_SEQ_DURATION_MS},
+                    "key": {"type": "string"},
+                    "action": {"type": "string", "enum": ["down", "up"]},
+                    "hold_ms": {"type": "integer", "minimum": 0, "maximum": crate::sequence::MAX_SEQ_DURATION_MS}
+                },
+                "required": ["at_ms", "key"]
+            }
+        }),
+    );
+    props.insert(
+        "checkpoints".to_string(),
+        json!({
+            "type": "array",
+            "maxItems": crate::sequence::MAX_SEQ_CHECKPOINTS,
+            "description": "Capture points: {at_ms, label?}, in non-decreasing at_ms order. At each offset — after that offset's events are issued — the broker screenshots the window; the result carries each frame's digest with freshness evidence, in order. At most 128.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "at_ms": {"type": "integer", "minimum": 0, "maximum": crate::sequence::MAX_SEQ_DURATION_MS},
+                    "label": {"type": "string"}
+                },
+                "required": ["at_ms"]
+            }
+        }),
+    );
+    let mut schema = Map::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), Value::Object(props));
+    schema.insert("required".to_string(), json!(["events"]));
+    schema
+}
+
+/// The tools one registration contributes.
 pub fn gui_tools(app: &GuiApp) -> Vec<Tool> {
     let observe = Tool::new(
         app.observe_tool(),
@@ -1058,7 +1152,33 @@ pub fn gui_tools(app: &GuiApp) -> Vec<Tool> {
             .idempotent(false)
             .open_world(false),
     );
-    vec![observe, actuate]
+    let sequence = Tool::new(
+        app.sequence_tool(),
+        format!(
+            "[actuate-class: default-deny — requires policy enablement \
+             (policy.actuate_enabled) and a per-call operator token] Run a \
+             timed input sequence against {}'s GUI: submit the whole \
+             timeline once (key down/up events at millisecond offsets, \
+             holds, chords) and the broker executes it server-side on a \
+             monotonic deadline schedule, capturing digest checkpoints at \
+             the offsets you name. For real-time input a per-command \
+             cadence cannot time. The result is the completion report: \
+             per-checkpoint digests with freshness evidence, measured \
+             scheduling error, and any keys released at the end. Bounded \
+             (8192 events, 600000 ms, 128 checkpoints); an invalid \
+             timeline is refused before any input is delivered.",
+            app.display_name
+        ),
+        Arc::new(sequence_schema()),
+    )
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(false)
+            .open_world(false),
+    );
+    vec![observe, actuate, sequence]
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1281,28 @@ mod x11 {
         Ok(codes)
     }
 
+    /// Resolves one sequence event's spec to its keycodes.
+    /// Identical to a chord entry's resolution, plus the
+    /// sequence grammar's one extension: a spec that is a
+    /// single modifier word names that modifier key itself
+    /// (see the `sequence` module), so it resolves to the
+    /// modifier's own keycode.
+    fn resolve_seq_spec_codes(
+        keymap: &std::collections::HashMap<u32, (u8, bool)>,
+        spec: &str,
+    ) -> GuiResult<Vec<u8>> {
+        let trimmed = spec.trim();
+        if !trimmed.contains('+')
+            && let Some(keysym) = modifier_keysym(&trimmed.to_lowercase())
+        {
+            let code = keymap.get(&keysym).map(|(code, _)| *code).ok_or_else(|| {
+                GuiError::failed(format!("modifier {trimmed:?} is unmapped on this server"))
+            })?;
+            return Ok(vec![code]);
+        }
+        resolve_spec_codes(keymap, spec)
+    }
+
     /// The keys one chord execution currently has down, with
     /// the release-all discipline the fail-safe rests on.
     /// Every code is recorded BEFORE its press is issued — a
@@ -1220,6 +1362,46 @@ mod x11 {
             if !self.codes.is_empty() {
                 let _ = self.release_all();
             }
+        }
+    }
+
+    /// The sequence executor's sink over one session: presses
+    /// and releases go through the call's PressedKeys guard
+    /// (so its release-all discipline covers aborts and
+    /// trailing downs), flushes go to the connection, and a
+    /// checkpoint is a screenshot of the target window.
+    struct X11SeqSink<'s, 'g> {
+        guard: &'g mut PressedKeys<'s>,
+        target: &'s WindowInfo,
+    }
+
+    impl crate::sequence::SeqSink for X11SeqSink<'_, '_> {
+        type Shot = Frame;
+
+        fn press(&mut self, keycode: u8) -> Result<(), String> {
+            self.guard.press(keycode).map_err(|e| e.message)
+        }
+
+        fn release(&mut self, keycode: u8) -> Result<(), String> {
+            self.guard.release(keycode).map_err(|e| e.message)
+        }
+
+        fn flush(&mut self) -> Result<(), String> {
+            self.guard
+                .session
+                .conn
+                .flush()
+                .map_err(|e| format!("flush during sequence: {e}"))
+        }
+
+        fn capture(
+            &mut self,
+            _checkpoint: &crate::sequence::CheckpointSpec,
+        ) -> Result<Frame, String> {
+            self.guard
+                .session
+                .screenshot(self.target)
+                .map_err(|e| e.message)
         }
     }
 
@@ -2071,6 +2253,159 @@ mod x11 {
                     truncate_title(&target.title)
                 ),
                 detail,
+            })
+        }
+
+        fn sequence(
+            &self,
+            app: &GuiApp,
+            plan: &crate::sequence::SequenceSpec,
+        ) -> GuiResult<SequenceOutcome> {
+            use crate::sequence::{ResolvedSeqEvent, group_schedule, run_schedule};
+            let session = self.connect()?;
+            let (_, target) = session.resolve(app)?;
+            // Bracket first, exactly as actuate: a sequence
+            // that cannot be bracketed does not happen.
+            let pre = session.screenshot(&target)?;
+            // Verified focus, the pool/swallow cure's discipline
+            // (0.7.0): XTest delivers to whatever holds focus at
+            // that instant, so an unverified focus could pour a
+            // whole timeline into the wrong window.
+            session.focus_window_verified(&target)?;
+            let keymap = session.keymap()?;
+            // Resolve every event before the first press (the
+            // chord discipline): a bad entry refuses the call
+            // with zero input delivered. The state machine is
+            // re-run on keycodes — authoritative for layout
+            // aliases the keysym-level check cannot see.
+            let mut resolved: Vec<(u64, ResolvedSeqEvent)> =
+                Vec::with_capacity(plan.events.len() * 2);
+            let mut down: Vec<(Vec<u8>, String)> = Vec::new();
+            for event in &plan.events {
+                let codes = resolve_seq_spec_codes(&keymap, &event.spec)?;
+                let mut set = codes.clone();
+                set.sort_unstable();
+                set.dedup();
+                if event.press {
+                    if let Some((_, other)) = down
+                        .iter()
+                        .find(|(held, _)| held.iter().any(|code| set.contains(code)))
+                    {
+                        return Err(GuiError::bad_arguments(format!(
+                            "sequence presses {:?} at {} ms while {:?} is still down \
+                             (a keycode is shared): duplicate keys are refused",
+                            event.spec, event.at_ms, other
+                        )));
+                    }
+                    down.push((set, event.spec.clone()));
+                    for &keycode in &codes {
+                        resolved.push((
+                            event.at_ms,
+                            ResolvedSeqEvent {
+                                keycode,
+                                press: true,
+                            },
+                        ));
+                    }
+                } else {
+                    match down.iter().position(|(held, _)| *held == set) {
+                        Some(position) => {
+                            down.remove(position);
+                        }
+                        None => {
+                            return Err(GuiError::bad_arguments(format!(
+                                "sequence releases {:?} at {} ms, but that key set is not down",
+                                event.spec, event.at_ms
+                            )));
+                        }
+                    }
+                    for &keycode in codes.iter().rev() {
+                        resolved.push((
+                            event.at_ms,
+                            ResolvedSeqEvent {
+                                keycode,
+                                press: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            let key_events = resolved.len();
+            let groups = group_schedule(&resolved, &plan.checkpoints);
+            let mut guard = PressedKeys::new(&session);
+            let run = {
+                let mut sink = X11SeqSink {
+                    guard: &mut guard,
+                    target: &target,
+                };
+                run_schedule(&groups, &plan.checkpoints, &mut sink)
+            };
+            // The release-all runs on every path out of the
+            // run — completion, abort, trailing downs — and a
+            // failure after a completed run fails the call,
+            // exactly as a chord's release failure does: a key
+            // may be stuck, and that is not a success.
+            let release = guard.release_all();
+            if run.completed {
+                release?;
+            }
+            std::thread::sleep(Duration::from_millis(ACTUATION_SETTLE_MS));
+            let post = session.screenshot(&target).ok();
+            let mut checkpoint_outcomes: Vec<CheckpointOutcome> =
+                Vec::with_capacity(run.checkpoints.len());
+            let mut checkpoint_json: Vec<Value> = Vec::with_capacity(run.checkpoints.len());
+            for result in run.checkpoints {
+                let crate::sequence::CheckpointResult {
+                    index,
+                    at_ms,
+                    captured_at_ms,
+                    shot,
+                    error,
+                } = result;
+                let spec = &plan.checkpoints[index];
+                checkpoint_json.push(json!({
+                    "label": spec.label,
+                    "at_ms": at_ms,
+                    "captured_at_ms": captured_at_ms,
+                    "sha256": shot.as_ref().map(|frame| frame.digest()),
+                    "capture_failed": error.is_some(),
+                    "error": error.clone(),
+                }));
+                checkpoint_outcomes.push(CheckpointOutcome {
+                    label: spec.label.clone(),
+                    at_ms,
+                    captured_at_ms,
+                    frame: shot,
+                    error,
+                });
+            }
+            let detail = json!({
+                "sequence": {
+                    "spec_events": plan.events.len(),
+                    "key_events": key_events,
+                    "events_issued": run.events_issued,
+                    "checkpoints": plan.checkpoints.len(),
+                    "duration_ms": plan.duration_ms,
+                    "wall_ms": run.wall_ms,
+                    "timing": run.timing.to_json(),
+                    "released_at_end": plan.released_at_end,
+                    "completed": run.completed,
+                    "abort": run.abort,
+                },
+                "checkpoints": checkpoint_json,
+            });
+            Ok(SequenceOutcome {
+                pre,
+                post,
+                target: format!(
+                    "sequence {} events {} checkpoints window {} {:?}",
+                    plan.events.len(),
+                    plan.checkpoints.len(),
+                    target.id,
+                    truncate_title(&target.title)
+                ),
+                detail,
+                checkpoints: checkpoint_outcomes,
             })
         }
     }

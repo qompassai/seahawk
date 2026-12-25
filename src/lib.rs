@@ -16,7 +16,12 @@
 //! ComfyUI, Aseprite, …) appear as `gui.<app>.observe` (read) and
 //! `gui.<app>.actuate` (actuate) tools, driven over X11 by Seahawk
 //! itself. Registration exists only as operator-edited policy data;
-//! there is no agent-callable registration path.
+//! there is no agent-callable registration path. The 0.8.0
+//! timed-sequence surface (`sequence` module) adds a third per-app
+//! tool, `gui.<app>.sequence` (actuate): a caller-submitted input
+//! timeline executed server-side on a monotonic deadline schedule
+//! with digest checkpoints, for real-time targets whose input
+//! windows a per-command cadence cannot hit.
 //!
 //! S5 adds vision grounding (`vision` module): three broker-level
 //! tools — `gui.observe` (screenshot + display geometry, frames
@@ -76,6 +81,7 @@ pub mod oplog;
 pub mod policy;
 pub mod profile;
 pub mod runner;
+pub mod sequence;
 pub mod server;
 pub mod stddown;
 pub mod stroke;

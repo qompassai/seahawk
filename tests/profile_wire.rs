@@ -302,7 +302,11 @@ fn gui_pack_serves_registered_app_tools() {
     let mut s = spawn("", tail, None, Some("gui"));
     assert_eq!(
         s.list_names(),
-        core_plus(&["gui.blender.actuate", "gui.blender.observe"])
+        core_plus(&[
+            "gui.blender.actuate",
+            "gui.blender.observe",
+            "gui.blender.sequence",
+        ])
     );
     // Without the pack, the same registration serves nothing.
     let mut s = spawn("", tail, None, None);

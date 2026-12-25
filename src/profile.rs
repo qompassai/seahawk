@@ -57,7 +57,8 @@ pub const ACQUIRE_TOOL: &str = "seahawk_acquire";
 pub const FEEDBACK_TOOL: &str = "code.feedback";
 
 /// The three S5 broker-level vision tools (pack `vision`).
-/// Per-app tools (`gui.<app>.observe` / `gui.<app>.actuate`)
+/// Per-app tools (`gui.<app>.observe` / `gui.<app>.actuate` /
+/// `gui.<app>.sequence`)
 /// belong to pack `gui` instead: they exist only for
 /// operator-registered applications, a different family from
 /// the broker-level verbs below.
@@ -81,7 +82,8 @@ pub enum Pack {
     /// The Godot target adapter's tools (`godot.*`).
     Godot,
     /// Per-app GUI tools from operator policy registrations
-    /// (`gui.<app>.observe`, `gui.<app>.actuate`) and the
+    /// (`gui.<app>.observe`, `gui.<app>.actuate`,
+    /// `gui.<app>.sequence`) and the
     /// generic-GUI floor's tools (`gui.floor_*`).
     Gui,
     /// The Unity target adapter's tools (`unity.*`).
