@@ -51,6 +51,19 @@ pub const MAX_FRAME_PIXELS: u64 = 16_777_216;
 /// screenshot, in milliseconds: long enough for the application
 /// to redraw, short enough to keep the broker responsive.
 pub const ACTUATION_SETTLE_MS: u64 = 150;
+/// Pool/swallow cure: bound on confirming that the target window
+/// actually holds the server's input focus after an actuation
+/// requests it, and the poll cadence of that confirmation.
+/// XTest key events are delivered to the focused window,
+/// whichever it is — an actuation that cannot confirm focus on
+/// its target refuses (`seahawk_focus_unconfirmed`) instead of
+/// sending keys into the void and reporting ok.
+pub const FOCUS_VERIFY_TIMEOUT_MS: u64 = 300;
+pub const FOCUS_VERIFY_POLL_MS: u64 = 10;
+/// Cap on the ancestor walk used to decide whether the focused
+/// window is the target or one of its descendants (some
+/// toolkits focus a child of the registered top-level window).
+pub const FOCUS_ANCESTOR_MAX_HOPS: usize = 32;
 /// Longest `key` hold, in milliseconds. The press and the
 /// release are issued by the same actuate call (see
 /// `ActuateAction::Key`), so a hold can never outlive the call
@@ -1078,6 +1091,21 @@ pub fn pick_target<'a>(matched: &[&'a WindowInfo]) -> Option<&'a WindowInfo> {
 // X11 backend
 // ---------------------------------------------------------------------------
 
+/// Whether the server's current input focus (`focus`, with
+/// `ancestors` = its parent chain, nearest first) amounts to
+/// delivery assurance for key events aimed at `target`: the
+/// focus is the target itself, or a descendant of it (some
+/// toolkits focus a child of the registered top-level window).
+/// The special focus values 0 (None) and 1 (PointerRoot) never
+/// confirm: under PointerRoot, delivery follows the pointer,
+/// which an actuation does not control.
+pub(crate) fn focus_confirmed(focus: u32, target: u32, ancestors: &[u32]) -> bool {
+    if focus == 0 || focus == 1 {
+        return false;
+    }
+    focus == target || ancestors.contains(&target)
+}
+
 mod x11 {
     use super::*;
     use std::time::Duration;
@@ -1405,6 +1433,100 @@ mod x11 {
                 .flush()
                 .map_err(|e| GuiError::failed(format!("flush after focus: {e}")))?;
             Ok(())
+        }
+
+        /// focus_window, verified: after requesting focus, poll
+        /// the server's actual input focus until it is the target
+        /// window (or a descendant of it) or the bounded deadline
+        /// passes. The pre-0.7.0 path requested focus and sent
+        /// keys immediately: XTest key events go to whatever
+        /// window holds the server's focus at that instant, so a
+        /// focus request a window manager had not yet honoured —
+        /// or focus sitting on another window entirely — delivered
+        /// the keys elsewhere (or nowhere) while the actuation
+        /// still reported ok: the press-swallow shape. An
+        /// actuation whose delivery cannot be assured now refuses
+        /// with `seahawk_focus_unconfirmed` BEFORE any key is
+        /// sent. (What no broker can assure is the target's own
+        /// handling of a delivered key; effect verification is
+        /// `gui.act_verified`'s contract, not actuate's.)
+        fn focus_window_verified(&self, window: &WindowInfo) -> GuiResult<()> {
+            self.focus_window(window)?;
+            let deadline =
+                std::time::Instant::now() + Duration::from_millis(FOCUS_VERIFY_TIMEOUT_MS);
+            loop {
+                if self.focus_on_target(window)? {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(GuiError::new(
+                        codes::FOCUS_UNCONFIRMED,
+                        format!(
+                            "input focus did not settle on {}'s window {} within \
+                             {FOCUS_VERIFY_TIMEOUT_MS} ms: synthetic key events are \
+                             delivered to the focused window, so the actuation was \
+                             refused before any key was sent",
+                            window.title, window.id
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(FOCUS_VERIFY_POLL_MS));
+            }
+        }
+
+        /// One read of the server's input focus, decided against
+        /// the target window (itself or a descendant). Used to
+        /// bracket a key actuation: confirmed before the first
+        /// key is sent, and re-read immediately after the last
+        /// one — a focus thief that steals the window mid-send
+        /// (the war-fixture case: a competing client re-taking
+        /// focus every millisecond) is caught by the closing
+        /// bracket even though it moved too fast for the opening
+        /// poll, and the actuation is reported failed rather
+        /// than ok. The residual the brackets cannot exclude is
+        /// a thief that steals AND restores focus to the target
+        /// inside the send itself; X offers no atomic
+        /// focus-and-send, so that residue is inherent to the
+        /// protocol, not to this broker.
+        fn focus_on_target(&self, window: &WindowInfo) -> GuiResult<bool> {
+            let focus = self
+                .conn
+                .get_input_focus()
+                .map_err(|e| GuiError::failed(format!("get_input_focus: {e}")))?
+                .reply()
+                .map_err(|e| GuiError::failed(format!("get_input_focus reply: {e}")))?
+                .focus;
+            let ancestors = if focus == window.id || focus == 0 || focus == 1 {
+                Vec::new()
+            } else {
+                self.focus_ancestors(focus)
+            };
+            Ok(focus_confirmed(focus, window.id, &ancestors))
+        }
+
+        /// The parent chain of `window`, nearest first, walked
+        /// with query_tree and bounded by
+        /// FOCUS_ANCESTOR_MAX_HOPS. A window that dies mid-walk
+        /// truncates the chain (the caller's next poll re-reads
+        /// the focus, which the server will have reverted).
+        fn focus_ancestors(&self, window: u32) -> Vec<u32> {
+            let mut chain = Vec::new();
+            let mut current = window;
+            for _ in 0..FOCUS_ANCESTOR_MAX_HOPS {
+                let Ok(cookie) = self.conn.query_tree(current) else {
+                    break;
+                };
+                let Ok(tree) = cookie.reply() else { break };
+                if tree.parent == 0 {
+                    break;
+                }
+                chain.push(tree.parent);
+                if tree.parent == tree.root {
+                    break;
+                }
+                current = tree.parent;
+            }
+            chain
         }
 
         fn warp(&self, root_x: i32, root_y: i32) -> GuiResult<()> {
@@ -1898,10 +2020,47 @@ mod x11 {
             // does not happen — the op log is the non-idempotency
             // record and it must hold both sides of the action.
             let pre = session.screenshot(&target)?;
-            session.focus_window(&target)?;
+            // Pool/swallow cure: keyboard-bearing actions are
+            // bracketed by focus verification — confirmed before
+            // the first key is sent, re-read immediately after
+            // the last one. Pointer actions are delivered by
+            // coordinates, not focus, so they keep the plain
+            // best-effort focus request.
+            let keyboard_bearing = matches!(
+                action,
+                ActuateAction::Key { .. } | ActuateAction::Type { .. } | ActuateAction::Focus
+            );
+            if keyboard_bearing {
+                session.focus_window_verified(&target)?;
+            } else {
+                session.focus_window(&target)?;
+            }
             let detail = session.perform(&target, action)?;
+            if keyboard_bearing && !session.focus_on_target(&target)? {
+                return Err(GuiError::new(
+                    codes::FOCUS_UNCONFIRMED,
+                    format!(
+                        "input focus left {}'s window {} during the actuation: \
+                         the keys were sent while delivery could not be assured \
+                         and may have landed in another window, so the actuation \
+                         is reported failed rather than ok",
+                        target.title, target.id
+                    ),
+                ));
+            }
             std::thread::sleep(Duration::from_millis(ACTUATION_SETTLE_MS));
-            let post = session.screenshot(&target).ok();
+            // Pool/swallow cure: a failed closing bracket is a
+            // failed actuation. The pre-0.7.0 code swallowed the
+            // error (`.ok()`) and reported ok with a
+            // `post_screenshot_failed` flag — an actuation whose
+            // closing evidence could not be captured is not ok.
+            let post = Some(session.screenshot(&target).map_err(|e| {
+                GuiError::failed(format!(
+                    "post-action screenshot failed: {} \
+                     (the action was performed, but its closing bracket could not be captured)",
+                    e.message
+                ))
+            })?);
             Ok(ActuateOutcome {
                 pre,
                 post,
@@ -2003,6 +2162,23 @@ use x11::X11Backend;
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn focus_confirmed_decision() {
+        // The target itself holds focus.
+        assert!(focus_confirmed(42, 42, &[]));
+        // A descendant of the target holds focus (the target is
+        // in the focused window's parent chain).
+        assert!(focus_confirmed(43, 42, &[44, 42, 1_000]));
+        // An unrelated window holds focus.
+        assert!(!focus_confirmed(43, 42, &[44, 45]));
+        assert!(!focus_confirmed(43, 42, &[]));
+        // None (0) and PointerRoot (1) never confirm, even with
+        // the target in the chain: delivery is unassured in both
+        // states.
+        assert!(!focus_confirmed(0, 42, &[42]));
+        assert!(!focus_confirmed(1, 42, &[42]));
+    }
 
     #[test]
     fn observe_vocabulary_is_closed() {

@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Pool/swallow cure on the GUI actuate surface (0.7.0): a
+  keyboard actuation is now bracketed by delivery verification.
+  After requesting input focus for the target window, the
+  backend polls the server's actual focus until it is the
+  target (or a descendant) — bounded at 300 ms — because XTest
+  key events are delivered to whatever window holds the focus
+  at that instant; and immediately after the last key is sent
+  it re-reads the focus, so a thief that steals the window
+  mid-send is caught by the closing bracket. If focus cannot
+  be confirmed, or was lost during the send, the actuation
+  fails with the new `seahawk_focus_unconfirmed` code instead
+  of reporting ok for keys that landed in another window (or
+  nowhere): the press-swallow shape found in the Yusha run-2
+  reconciliation (hatch
+  `~/workspace/seahawk-pool-swallow-cure-20261225/RECORD.md`).
+  A failed post-action screenshot is likewise a failed
+  actuation now (it was swallowed into an ok result with a
+  `post_screenshot_failed` flag). Actuate results additionally
+  carry the bracket frames' freshness reports
+  (`pre_freshness` / `post_freshness`), and captures served
+  through `gui.act_verified` — its content-screened captures
+  and its inner actuation's brackets — register in the
+  freshness ledger like every other served capture (they
+  bypassed registration before, so the ledger understated the
+  session). The reconciliation also established what did NOT
+  need curing: run 2's recurring frame digests were the game's
+  own deterministic states (an idle/lunge pair at a blocked
+  pocket, a canonical post-respawn frame), captured faithfully
+  by two independent paths; no broker frame pool exists on any
+  observe surface.
+
 - Stale-frame cure on the GUI observe surface (0.6.0): every
   served capture now carries freshness evidence — a broker
   capture sequence, a wall timestamp, and repeat linkage

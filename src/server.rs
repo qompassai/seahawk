@@ -2553,19 +2553,28 @@ impl SeahawkServer {
                 // Stale-frame cure: actuation frames register too,
                 // so a later observe's freshness baseline and
                 // repeat linkage cover the whole session.
-                self.freshness.register(&app_name_owned, &pre.digest());
-                if let Some(post_frame) = &post {
+                // Pool/swallow cure: the reports are also surfaced
+                // in the result payload, so a caller can see the
+                // bracket frames' repeat linkage (capture sequence,
+                // first-seen, same-digest count) without waiting
+                // for the next observe to reveal it.
+                let pre_report = self.freshness.register(&app_name_owned, &pre.digest());
+                let post_report = post.as_ref().map(|post_frame| {
                     self.freshness
-                        .register(&app_name_owned, &post_frame.digest());
-                }
+                        .register(&app_name_owned, &post_frame.digest())
+                });
                 let mut payload = detail;
                 if let Some(object) = payload.as_object_mut() {
                     object.insert("app".to_string(), json!(app_name_owned));
                     object.insert("pre_sha256".to_string(), json!(pre.digest()));
+                    object.insert("pre_freshness".to_string(), pre_report.to_json());
                     object.insert(
                         "post_sha256".to_string(),
                         json!(post.as_ref().map(Frame::digest)),
                     );
+                    if let Some(post_report) = post_report {
+                        object.insert("post_freshness".to_string(), post_report.to_json());
+                    }
                     if post.is_none() {
                         object.insert("post_screenshot_failed".to_string(), json!(true));
                     }
@@ -3597,7 +3606,18 @@ impl SeahawkServer {
             let capture = self.gui.capture(app)?;
             last_sha = capture.frame.digest();
             match vision::frame_content(&capture.frame) {
-                Ok(vision::FrameContent::Content) => return Ok(capture),
+                Ok(vision::FrameContent::Content) => {
+                    // Pool/swallow cure: captures served through
+                    // gui.act_verified register in the freshness
+                    // ledger like every other served capture (the
+                    // pre-0.7.0 path bypassed registration, so the
+                    // ledger understated what the broker had
+                    // served). Poll captures that are discarded as
+                    // suspect-blank are not served and do not
+                    // register.
+                    self.freshness.register(&app.name, &capture.frame.digest());
+                    return Ok(capture);
+                }
                 Ok(vision::FrameContent::SuspectBlank) => {
                     if poll < 5 {
                         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -3882,6 +3902,15 @@ impl SeahawkServer {
                 Ok(outcome) => outcome,
                 Err(error) => return ActVerifiedEnd::Failed(error),
             };
+            // Pool/swallow cure: the inner actuation's bracket
+            // frames register in the freshness ledger too (the
+            // pre-0.7.0 act_verified path bypassed the gui_call
+            // registration, so these captures were served but
+            // uncounted).
+            self.freshness.register(&app.name, &outcome.pre.digest());
+            if let Some(post_frame) = &outcome.post {
+                self.freshness.register(&app.name, &post_frame.digest());
+            }
             // --- Verify against a fresh, content-screened capture.
             let post_capture = match self.capture_contentful(app) {
                 Ok(capture) => capture,

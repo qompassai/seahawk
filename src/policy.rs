@@ -59,6 +59,15 @@ pub mod codes {
     /// app is not presenting new frames. The frozen frame is NOT
     /// served as if current; the caller decides how to proceed.
     pub const STALE_FRAME: &str = "seahawk_stale_frame";
+    /// Pool/swallow cure (2026-12-25): an actuation's delivery
+    /// could not be assured — after the broker requested input
+    /// focus for the target window, the server's focus did not
+    /// settle on that window (or a descendant) inside the bounded
+    /// verification window, so synthetic key events would have
+    /// been delivered to whatever window did hold focus. The
+    /// actuation is refused BEFORE any key is sent; it is never
+    /// reported ok on spec.
+    pub const FOCUS_UNCONFIRMED: &str = "seahawk_focus_unconfirmed";
     /// Wiring (D-230): no configured tooling route can serve a
     /// `code.feedback` check (server unconfigured, unspawned, or
     /// the language unpinned) — feedback reports unavailable,
