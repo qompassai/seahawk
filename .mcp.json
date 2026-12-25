@@ -3,7 +3,9 @@
     "seahawk": {
       "command": "/opt/seahawk/bin/seahawk",
       "args": [
-        "/home/phaedrus/.config/seahawk/seahawk.toml"
+        "/home/phaedrus/.config/seahawk/seahawk.toml",
+        "--profile",
+        "full"
       ]
     }
   }
