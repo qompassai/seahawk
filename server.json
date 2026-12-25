@@ -15,7 +15,7 @@
       "ai.qompass/seahawk/generated-from": {
         "date": "2026-12-25",
         "generator": "gunsmith 0.16.0",
-        "sourceCommit": "0c24859"
+        "sourceCommit": "6f5cd85"
       }
     }
   },
@@ -36,6 +36,6 @@
     "url": "https://github.com/qompassai/seahawk"
   },
   "title": "Seahawk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "websiteUrl": "https://qompass.ai/solutions/seahawk/"
 }

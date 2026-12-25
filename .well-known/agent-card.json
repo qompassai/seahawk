@@ -7,7 +7,7 @@
           "generatedFrom": {
             "date": "2026-12-25",
             "generator": "gunsmith 0.16.0",
-            "sourceCommit": "0c24859"
+            "sourceCommit": "6f5cd85"
           },
           "implementation": "rmcp",
           "interface": "mcp",
@@ -132,5 +132,5 @@
       "url": "/opt/seahawk/bin/seahawk"
     }
   ],
-  "version": "0.7.0"
+  "version": "0.8.0"
 }
